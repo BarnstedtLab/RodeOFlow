@@ -205,6 +205,17 @@ class FaceAnalyzer():
         # define face anchors
         anchor_names = ['nosetip', 'forehead', 'mouthtip',
                         'chin', 'tearduct', 'eyelid2']
+        if manual_anchor:
+            manual_anchor = dict(manual_anchor)
+            if 'eyelid_bottom' in manual_anchor and 'eyelid2' not in manual_anchor:
+                manual_anchor['eyelid2'] = manual_anchor.pop('eyelid_bottom')
+
+            unknown_keys = set(manual_anchor) - set(anchor_names)
+            if unknown_keys:
+                raise ValueError(
+                    f"Unknown anchor(s): {sorted(unknown_keys)}. "
+                    f"Valid keys are {anchor_names + ['eyelid_bottom']}."
+                )
         face_anchor = pd.DataFrame(index=['x', 'y'], columns=anchor_names)
         for anchor_name in anchor_names:
             if manual_anchor and anchor_name in manual_anchor:
@@ -534,32 +545,49 @@ class FaceAnalyzer():
 
         return envelope, pd.Series(peak_flags, index=series.index)
 
-    def analyse(self, face_file: Path, landmark_dir: Path, overwrite=False, use_nmf_masks=True):
+    def analyse(
+        self, face_file: Path, landmark_dir: Path, overwrite: bool = False,
+        use_nmf_masks: bool = True,
+        manual_anchor: dict[str, tuple[float, float] | None] | None = None,
+    ):
         out_file = face_file.with_name(face_file.stem + '_rodeoflow.h5')
         out_grid = face_file.with_name(face_file.stem + '_optical_flow_grid.npz')
         if out_file.exists() and not overwrite:
             print(f"{out_file} already analysed, skipping ahead...")
             return
+
+        # Merge FaceConfig defaults with per-video overrides (passing None clears a config anchor)
+        merged_anchors = dict(self.cfg.manual_anchor) if self.cfg.manual_anchor else {}
+        if manual_anchor:
+            for key, coords in manual_anchor.items():
+                if coords is None:
+                    merged_anchors.pop(key, None)
+                else:
+                    merged_anchors[key] = coords
+
         markers_face = load_markers(face_file, key=None)
         video_file = get_video_for_marker(face_file, landmark_dir)
         fps, w, h, cap = video_info(video_file)
         markers_face = confidence_na(self.cfg.conf_thresh, markers_face)
         interpolation_limits = self._interpolation_limits(fps)
 
-        markers_face.loc[:, ['pupil'+str(n+1) for n in range(6)]] = \
-            markers_face.loc[:, ['pupil'+str(n+1) for n in range(6)]].interpolate(
+        markers_face.loc[:, ['pupil' + str(n + 1) for n in range(6)]] = \
+            markers_face.loc[:, ['pupil' + str(n + 1) for n in range(6)]].interpolate(
                 method='linear', limit=interpolation_limits['pupil'])
 
-        # Extracting pupil and eyelid data
         pupil_raw = self._pupilextraction(
-            markers_face[['pupil'+str(n+1) for n in range(6)]].values)
+            markers_face[['pupil' + str(n + 1) for n in range(6)]].values)
         eyelid_dist_raw = pd.Series(dlc_pointdistance2(
             markers_face['eyelid1'], markers_face['eyelid2']), name='EyeLidDist')
 
-        # Define and save face regions
+        # Define and save face regions using merged anchors
         face_masks, face_anchor = self._define_faceregions(
-            markers_face, video_file, face_file, manual_anchor=self.cfg.manual_anchor,
-            base_resolution=self.cfg.base_resolution, faceregions_sizes=self.cfg.faceregions_sizes
+            markers_face,
+            video_file,
+            face_file,
+            manual_anchor=merged_anchors or None,
+            base_resolution=self.cfg.base_resolution,
+            faceregions_sizes=self.cfg.faceregions_sizes,
         )
 
         # Extract motion in face regions
