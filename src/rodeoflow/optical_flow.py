@@ -59,9 +59,10 @@ class DynamicMasks:
         mouth = anchors['mouthtip'].values
         chin = anchors['chin'].values
         forehead = anchors['forehead'].values
+        cheek = anchors['cheek_center'].values
 
         whiskerpad_center = np.vstack([nosetip, tearduct, mouth]).mean(axis=0)
-        self.anchors = np.array([nosetip, whiskerpad_center, mouth, chin, tearduct, forehead])
+        self.anchors = np.array([nosetip, whiskerpad_center, mouth, cheek, tearduct, forehead])
 
     def compute_geometric_face_mask(self, padding_pixels=35, forehead_boost_fraction=0.15):
         padding_pixels = int(padding_pixels)

@@ -267,6 +267,8 @@ class FaceAnalyzer():
         eyelid_pt  = get_pt('eyelid_bottom')
         face_anchor.at['x', 'whiskerpad_center'] = np.nan
         face_anchor.at['y', 'whiskerpad_center'] = np.nan
+        face_anchor.at['x', 'cheek_center'] = np.nan
+        face_anchor.at['y', 'cheek_center'] = np.nan
 
         # whisker inference
         whisker_r = 0.0
@@ -307,6 +309,8 @@ class FaceAnalyzer():
             mask_cheek = canvas.astype(bool)
         else:
             centre_cheek = tuple(np.round(eyelid_pt + (chin_pt - eyelid_pt)/2).astype(int))
+            face_anchor.at['x', 'cheek_center'] = centre_cheek[0]
+            face_anchor.at['y', 'cheek_center'] = centre_cheek[1]
             dist = np.linalg.norm(chin_pt - eyelid_pt)
             axes = get_axes('cheek') or ((2.5/5)*dist, (1/4)*dist)
             mask_cheek = create_mask(centre_cheek, axes, angle=0)
