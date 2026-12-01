@@ -443,10 +443,10 @@ class NMFBuilder:
 
         # 2. Save vector PDF for Adobe Illustrator editing
         combined_pdf_path = out_dir / f"{video_path.stem}_all_masks_and_landmarks.pdf"
-        plt.savefig(combined_pdf_path, format='pdf', bbox_inches='tight', pad_inches=0.1, transparent=True, dpi=300)
+        #plt.savefig(combined_pdf_path, format='pdf', bbox_inches='tight', pad_inches=0.1, transparent=True, dpi=300)
 
-        print(f"Saved validation PNG to: {combined_png_path}")
-        print(f"Saved Illustrator-editable PDF to: {combined_pdf_path}")
+        print(f"Saved mask validation to: {combined_png_path}")
+        #print(f"Saved Illustrator-editable PDF to: {combined_pdf_path}")
         plt.close(fig_all)
 
     def save_continuous_footprints(self, label_map, cur_gray, video_path, footprints=None, smooth_sigma=10.0):
