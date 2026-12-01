@@ -167,6 +167,7 @@ class FaceAnalyzer():
 
         # extract pupil diameter
         pupil_diam_raw = pd.Series(pupil_circle[:, 1], dtype=np.float32)
+        pupil_diam_raw *= 2
 
         return pd.DataFrame({'PupilX': pupil_x_raw,
                             'PupilY': pupil_y_raw,
