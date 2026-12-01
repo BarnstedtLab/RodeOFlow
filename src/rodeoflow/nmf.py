@@ -89,23 +89,22 @@ class NMFBuilder:
         H_init = np.full((self.n_components, n_features), 1e-7, dtype=np.float32)
         
         # Build spatial priors (H_init)
-        for i, (x, y) in enumerate(self.scaled_keypoints): # loop through all anatomical landmarks
+        for i, (x, y) in enumerate(self.scaled_keypoints):
             if np.isnan(x) or np.isnan(y):
                 continue
 
-            # init empty prior in frame size
+            # Scale down prior radius/blur specifically for the Mouth keypoint (index 2)
+            prior_scale = 0.55 if i == 2 else 1.0
+            local_sigma = max(self.probe_sigma * prior_scale, 2.5)
+
             mask = np.zeros((self.h_down, self.w_down), dtype=np.float32)
-            
-            # init a kernel for gaussian blur (odd size)
-            kernel_size = int(self.probe_sigma * 4)
+            kernel_size = int(local_sigma * 4)
             if kernel_size % 2 == 0:
                 kernel_size += 1
-            kernel_size = max(kernel_size, 15)
+            kernel_size = max(kernel_size, 9)
 
-            # place a filled circle (1.o) of given radius on the anatomical landmark
-            cv2.circle(mask, (int(x), int(y)), int(self.probe_sigma * 1.5), 1.0, thickness=-1)
-            # weight the circle filling and edges by gaussian blurring
-            mask = cv2.GaussianBlur(mask, (kernel_size, kernel_size), sigmaX=self.probe_sigma)
+            cv2.circle(mask, (int(x), int(y)), max(int(local_sigma * 1.5), 2), 1.0, thickness=-1)
+            mask = cv2.GaussianBlur(mask, (kernel_size, kernel_size), sigmaX=local_sigma)
             
             # flatten the gaussian prior and duplicate it across all K channels
             flattened_prior = np.tile(mask.ravel(), n_channels) # shape (K x n_channels)
@@ -223,7 +222,7 @@ class NMFBuilder:
         for r_idx in range(num_anchors):
             cx, cy = self.keypoints[r_idx]
             # r_idx < 1 ensures only nose and whiskerpad masks are updated, if removed all facial masks would be updated!!
-            if r_idx > 1 or np.isnan(cx) or np.isnan(cy):
+            if r_idx > 3 or np.isnan(cx) or np.isnan(cy):
                 overlap_matrix[r_idx, :] = -1.0
                 continue
             y_idx, x_idx = np.indices((self.height, self.width))
@@ -267,6 +266,7 @@ class NMFBuilder:
         new_px_counts = []
         num_anchors = min(len(self.keypoints), len(self.base_masks))
         plot_masks_2d = {}
+        continuous_footprints_2d = {}
         
         for r_idx in range(num_anchors):
             true_nmf_idx = matched_indices[r_idx]
@@ -283,7 +283,13 @@ class NMFBuilder:
                 cx_int = max(0, min(cx_int, self.width - 1))
                 cy_int = max(0, min(cy_int, self.height - 1))
                 y_idx, x_idx = np.indices((self.height, self.width))
-                guardrail = np.exp(-((x_idx - cx)**2 + (y_idx - cy)**2) / (2 * self.guardrail_sigma**2)) # place gaussian on landmark
+                if r_idx == 2:
+                    sigma_x = self.guardrail_sigma * 0.75
+                    sigma_y = self.guardrail_sigma * 0.35  # Sharp dorsoventral cutoff toward whiskerpad
+                    guardrail = np.exp(-(((x_idx - cx)**2 / (2 * sigma_x**2)) + ((y_idx - cy)**2 / (2 * sigma_y**2))))
+                else:
+                    guardrail = np.exp(-((x_idx - cx)**2 + (y_idx - cy)**2) / (2 * self.guardrail_sigma**2))
+                #guardrail = np.exp(-((x_idx - cx)**2 + (y_idx - cy)**2) / (2 * self.guardrail_sigma**2)) # place gaussian on landmark
                 
                 clean_footprint = raw_footprint * guardrail # multiply nmf component by gaussain to ensure anatomical plausibility
                 
@@ -291,6 +297,8 @@ class NMFBuilder:
                 max_w = np.max(clean_footprint)
                 if max_w > 0:
                     clean_footprint /= max_w
+
+                continuous_footprints_2d[true_nmf_idx] = clean_footprint.copy()
                 
                 footprint_8u = (clean_footprint * 255).astype(np.uint8) # integer representation of nmf mask
                 nonzero_pixels = footprint_8u[footprint_8u > 5] # filter out 0 nmf weight componennts
@@ -344,6 +352,7 @@ class NMFBuilder:
 
         # save mask to files
         self.save_mask_overlays(label_map, cur_gray, video_path, final_masks=plot_masks_2d)
+        self.save_continuous_footprints(label_map, cur_gray, video_path, footprints=continuous_footprints_2d)
 
         # convert dense masks with many 0s to sparse masks for more efficient processing 
         masks_sp = sp.csr_matrix(np.vstack(new_masks))
@@ -353,68 +362,200 @@ class NMFBuilder:
     
     def save_mask_overlays(self, label_map, cur_gray, video_path, final_masks=None):
         '''
-        Saves mask picture as control output
+        Saves mask picture as control output (both PNG and Illustrator-editable vector PDF)
         '''
+        # Ensure text/fonts export as editable outlines/TrueType in Illustrator
+        plt.rcParams['pdf.fonttype'] = 42
+        plt.rcParams['ps.fonttype'] = 42
+
         fig_all, ax_all = plt.subplots(figsize=(10, 8))
+        # Keep only the underlying grayscale video frame rasterized
         ax_all.imshow(cur_gray, cmap='gray', rasterized=True)
 
-        cmap_dict_local = {
-            'Whiskerpad': plt.cm.magma,
-            'Nose': plt.cm.viridis,
-            'Mouth': plt.cm.plasma
+        # Colorblind-safe qualitative palette (Okabe-Ito) with high contrast over grayscale
+        color_dict_local = {
+            'Whiskerpad': '#D55E00',  # Vermilion / Orange-Red
+            'Nose':       '#0072B2',  # Strong Blue
+            'Mouth':      '#009E73',  # Bluish Green / Teal
+            'Cheek':      '#E69F00',  # Amber / Gold
         }
-        default_cmap = plt.cm.Purples
+        default_color = '#CC79A7'     # Reddish Purple fallback
 
-        # lot all spatial masks as distinct colored overlays
+        # Plot all spatial masks as vector polygons + vector contours
         if final_masks:
             for nmf_idx, mask_2d in final_masks.items():
                 if nmf_idx in label_map:
                     region_name = label_map[nmf_idx]
-                    if region_name == 'Chin' or region_name == 'Cheek':
+                    if region_name == 'TEST':
                         continue
-                    cmap = default_cmap
-                    for name, cm in cmap_dict_local.items():
-                        if name in region_name:
-                            cmap = cm
-                            break
-                    
-                    edge_color = cmap(0.8)
-                    
-                    ax_all.contour(
-                        mask_2d > 0, 
-                        levels=[0.5], 
-                        colors=[edge_color], 
-                        linewidths=2.5,
-                        alpha=0.9
-                    )
-                    
-                    fill_overlay = np.zeros((*mask_2d.shape, 4))
-                    fill_overlay[mask_2d > 0] = cmap(0.6) # Base color
-                    fill_overlay[mask_2d > 0, 3] = 0.35   # 35% opacity
-                    ax_all.imshow(fill_overlay)
 
-        # Scatter plot all anatomical landmarks (Keypoints)
+                    base_color = default_color
+                    for name, hex_col in color_dict_local.items():
+                        if name in region_name:
+                            base_color = hex_col
+                            break
+
+                    mask_bool = (mask_2d > 0).astype(float)
+                    if not np.any(mask_bool):
+                        continue
+
+                    # Vector interior fill (editable polygon in Adobe Illustrator)
+                    ax_all.contourf(
+                        mask_bool,
+                        levels=[0.5, 1.5],
+                        colors=[base_color],
+                        alpha=0.35,
+                        zorder=2
+                    )
+
+                    # Vector boundary stroke (editable path in Adobe Illustrator)
+                    ax_all.contour(
+                        mask_bool,
+                        levels=[0.5],
+                        colors=[base_color],
+                        linewidths=2.0,
+                        alpha=0.95,
+                        zorder=3
+                    )
+
+        # Scatter plot all anatomical landmarks (Keypoints) as vector markers
         if hasattr(self, 'keypoints') and self.keypoints is not None:
             for idx, (x, y) in enumerate(self.keypoints):
-                if not (np.isnan(x) or np.isnan(y)): # Filter out dropped/missing DLC/SLEAP points
+                if not (np.isnan(x) or np.isnan(y)):
                     ax_all.scatter(
-                        x, y, 
-                        color='red', 
-                        marker='+', 
-                        s=150,           # Size of the marker
-                        linewidths=2.5, 
-                        zorder=5,        # Ensure markers render on top of the masks
-                        label='Landmark' if idx == 0 else "" # Prevent legend duplication
+                        x, y,
+                        color='#FF2A2A',
+                        marker='+',
+                        s=150,
+                        linewidths=2.5,
+                        zorder=5,
+                        label='Landmark' if idx == 0 else ""
                     )
-                    
 
         ax_all.axis('off')
         video_path = Path(video_path)
         out_dir = video_path.parent / 'rodeoflow'
         out_dir.mkdir(parents=True, exist_ok=True)
-        
-        # Save as a high-resolution PNG
+
+        # 1. Save high-resolution PNG for quick inspection
         combined_png_path = out_dir / f"{video_path.stem}_all_masks_and_landmarks.png"
         plt.savefig(combined_png_path, format='png', bbox_inches='tight', pad_inches=0.1, transparent=True, dpi=300)
-        print(f"Saved comprehensive mask/landmark validation PNG to: {combined_png_path}")
+
+        # 2. Save vector PDF for Adobe Illustrator editing
+        combined_pdf_path = out_dir / f"{video_path.stem}_all_masks_and_landmarks.pdf"
+        plt.savefig(combined_pdf_path, format='pdf', bbox_inches='tight', pad_inches=0.1, transparent=True, dpi=300)
+
+        print(f"Saved validation PNG to: {combined_png_path}")
+        print(f"Saved Illustrator-editable PDF to: {combined_pdf_path}")
         plt.close(fig_all)
+
+    def save_continuous_footprints(self, label_map, cur_gray, video_path, footprints=None, smooth_sigma=10.0):
+        '''
+        Saves smooth, continuous NMF spatial weight heatmaps with white iso-contours
+        for Nose and Whiskerpad matching the smooth visual style.
+        '''
+        plt.rcParams['pdf.fonttype'] = 42
+        plt.rcParams['ps.fonttype'] = 42
+
+        fig, ax = plt.subplots(figsize=(10, 8))
+        ax.imshow(cur_gray, cmap='gray', rasterized=True)
+
+        cmap_dict = {
+            'Nose': plt.cm.viridis,
+            'Whiskerpad': plt.cm.magma,
+            'Mouth': plt.cm.viridis,
+            'Chin': plt.cm.magma,
+        }
+        # Evenly spaced contour levels matching the 3–4 smooth concentric rings
+        contour_levels = [0.22, 0.45, 0.70]
+        min_thresh = 0.22
+
+        if footprints:
+            for nmf_idx, fp_2d in footprints.items():
+                if nmf_idx not in label_map:
+                    continue
+
+                region_name = label_map[nmf_idx]
+                print(region_name)
+                if region_name not in cmap_dict:
+                    continue
+
+                cmap = cmap_dict[region_name]
+
+                # 1. Smooth out grid artifacts, pixel noise, and sharp ROI edges
+                smooth_fp = ndi.gaussian_filter(fp_2d.astype(np.float32), sigma=smooth_sigma)
+                max_val = np.max(smooth_fp)
+                if max_val <= 0:
+                    continue
+                smooth_fp /= max_val
+
+                # 2. Keep only the main connected component at the lowest contour level
+                #    (eliminates detached small ring speckles)
+                labeled, _ = ndi.label(smooth_fp >= min_thresh)
+                peak_y, peak_x = np.unravel_index(np.argmax(smooth_fp), smooth_fp.shape)
+                main_id = labeled[peak_y, peak_x]
+                if main_id > 0:
+                    # Smoothly taper anything outside the main island
+                    island_mask = ndi.gaussian_filter((labeled == main_id).astype(np.float32), sigma=3.0)
+                    smooth_fp *= island_mask
+                    if np.max(smooth_fp) > 0:
+                        smooth_fp /= np.max(smooth_fp)
+
+                # 3. Quadratic alpha ramp: completely transparent at min_thresh so dark
+                #    purple/black colormap tails don't create a smoky border
+                norm_t = np.clip((smooth_fp - min_thresh) / (1.0 - min_thresh), 0.0, 1.0)
+                alpha_map = 0.45 + 0.40 * norm_t
+                alpha_map[smooth_fp < min_thresh] = 0.0
+
+                # Map [min_thresh, 1.0] across the full colormap so the outer ring gets rich color
+                masked_fp = np.ma.masked_where(smooth_fp < min_thresh, smooth_fp)
+                ax.imshow(
+                    masked_fp,
+                    cmap=cmap,
+                    vmin=min_thresh,
+                    vmax=1.0,
+                    alpha=alpha_map,
+                    interpolation='bilinear',
+                    zorder=2
+                )
+
+                # 4. Crisp, smooth white iso-intensity contour rings
+                valid_levels = [lvl for lvl in contour_levels if np.max(smooth_fp) > lvl]
+                if valid_levels:
+                    ax.contour(
+                        smooth_fp,
+                        levels=valid_levels,
+                        colors='white',
+                        linewidths=2.0,
+                        alpha=0.90,
+                        zorder=3
+                    )
+
+                # 5. Bold white label positioned above the top contour
+                ys, xs = np.where(smooth_fp >= min_thresh)
+                if len(xs) > 0:
+                    label_x = np.mean(xs)
+                    label_y = max(np.min(ys) - 14, 15)
+                    ax.text(
+                        label_x,
+                        label_y,
+                        region_name,
+                        color='white',
+                        fontsize=18,
+                        fontweight='bold',
+                        ha='center',
+                        va='bottom',
+                        zorder=4
+                    )
+
+        ax.axis('off')
+        video_path = Path(video_path)
+        out_dir = video_path.parent / 'rodeoflow'
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        png_path = out_dir / f"{video_path.stem}_nose_whiskerpad_footprints.png"
+        pdf_path = out_dir / f"{video_path.stem}_nose_whiskerpad_footprints.pdf"
+
+        plt.savefig(png_path, format='png', bbox_inches='tight', pad_inches=0.0, dpi=300)
+        plt.savefig(pdf_path, format='pdf', bbox_inches='tight', pad_inches=0.0, dpi=300)
+        plt.close(fig)
