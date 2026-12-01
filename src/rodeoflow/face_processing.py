@@ -167,6 +167,7 @@ class FaceAnalyzer():
 
         # extract pupil diameter
         pupil_diam_raw = pd.Series(pupil_circle[:, 1], dtype=np.float32)
+        pupil_diam_raw *= 2
 
         return pd.DataFrame({'PupilX': pupil_x_raw,
                             'PupilY': pupil_y_raw,
@@ -205,6 +206,17 @@ class FaceAnalyzer():
         # define face anchors
         anchor_names = ['nosetip', 'forehead', 'mouthtip',
                         'chin', 'tearduct', 'eyelid2']
+        if manual_anchor:
+            manual_anchor = dict(manual_anchor)
+            if 'eyelid_bottom' in manual_anchor and 'eyelid2' not in manual_anchor:
+                manual_anchor['eyelid2'] = manual_anchor.pop('eyelid_bottom')
+
+            unknown_keys = set(manual_anchor) - set(anchor_names)
+            if unknown_keys:
+                raise ValueError(
+                    f"Unknown anchor(s): {sorted(unknown_keys)}. "
+                    f"Valid keys are {anchor_names + ['eyelid_bottom']}."
+                )
         face_anchor = pd.DataFrame(index=['x', 'y'], columns=anchor_names)
         for anchor_name in anchor_names:
             if manual_anchor and anchor_name in manual_anchor:
@@ -267,6 +279,8 @@ class FaceAnalyzer():
         eyelid_pt  = get_pt('eyelid_bottom')
         face_anchor.at['x', 'whiskerpad_center'] = np.nan
         face_anchor.at['y', 'whiskerpad_center'] = np.nan
+        face_anchor.at['x', 'cheek_center'] = np.nan
+        face_anchor.at['y', 'cheek_center'] = np.nan
 
         # whisker inference
         whisker_r = 0.0
@@ -307,6 +321,8 @@ class FaceAnalyzer():
             mask_cheek = canvas.astype(bool)
         else:
             centre_cheek = tuple(np.round(eyelid_pt + (chin_pt - eyelid_pt)/2).astype(int))
+            face_anchor.at['x', 'cheek_center'] = centre_cheek[0]
+            face_anchor.at['y', 'cheek_center'] = centre_cheek[1]
             dist = np.linalg.norm(chin_pt - eyelid_pt)
             axes = get_axes('cheek') or ((2.5/5)*dist, (1/4)*dist)
             mask_cheek = create_mask(centre_cheek, axes, angle=0)
@@ -430,39 +446,54 @@ class FaceAnalyzer():
                 out[key] = int(max(min_frames, round(float(val) * float(fps))))
         return out
 
-    def _perform_pca(self, angles, magnitudes, axis=None, reference_vector=None):
-        u = magnitudes * np.cos(angles)
-        v = magnitudes * np.sin(angles)
-        u = u.flatten()
-        v = v.flatten()
-        if (np.isnan(u).any() or np.isnan(v).any()):
-            print(f"found nans: u -> {np.isnan(u).sum()}, v -> {np.isnan(v).sum()}")
-        u = np.nan_to_num(u, 0.)
-        v = np.nan_to_num(v, 0.)
+    def _perform_pca(
+        self,
+        angles,
+        magnitudes,
+        axis=None,
+        reference_vector=None,
+        uncentered: bool = True,
+    ):
+        u = np.asarray(magnitudes, dtype=np.float64).ravel() * np.cos(np.asarray(angles, dtype=np.float64).ravel())
+        v = np.asarray(magnitudes, dtype=np.float64).ravel() * np.sin(np.asarray(angles, dtype=np.float64).ravel())
 
-        X = np.column_stack((u, v))
+        valid = np.isfinite(u) & np.isfinite(v)
+        if not valid.all():
+            print(f"found nans: u -> {np.isnan(u).sum()}, v -> {np.isnan(v).sum()} (excluded from PCA fit)")
+
+        if valid.sum() < 2:
+            raise ValueError("Insufficient finite optical flow frames to fit PCA.")
+
+        X_valid = np.column_stack((u[valid], v[valid]))
+        # Symmetrizing forces sample mean to (0, 0) -> PCA fits an uncentered vector through the origin
+        X_fit = np.vstack((X_valid, -X_valid)) if uncentered else X_valid
+
         pca = PCA(n_components=1)
-        pca.fit(X)
+        pca.fit(X_fit)
 
         if axis is None:
-            main_axis = pca.components_[0]
-            # Flip axis if it points away from the reference vector
+            main_axis = pca.components_[0].copy()
             if reference_vector is not None:
-                if np.dot(main_axis, reference_vector) < 0:
-                    main_axis[0] *= -1
-                    main_axis[1] *= -1
-                    print('Main axis rotated to align with reference vector!')
+                ref = np.asarray(reference_vector, dtype=np.float64).ravel()
+                if np.linalg.norm(ref) > 1e-8 and np.dot(main_axis, ref) < 0:
+                    main_axis *= -1.0
+                    print("Main axis rotated to align with reference vector!")
         else:
-            main_axis = axis
+            main_axis = np.asarray(axis, dtype=np.float64).ravel()
+            main_axis = main_axis / np.linalg.norm(main_axis)
 
         explained_var = pca.explained_variance_ratio_[0]
-
         print(f"Main Axis of Motion: u={main_axis[0]:.2f}, v={main_axis[1]:.2f}")
         print(f"This axis explains {explained_var*100:.1f}% of all movement.")
 
-        # Project data onto the final axis
-        projection = u * main_axis[0] + v * main_axis[1]
+        # preserving NaNs
+        if uncentered:
+            projection = u * main_axis[0] + v * main_axis[1]
+        else:
+            projection = (u - pca.mean_[0]) * main_axis[0] + (v - pca.mean_[1]) * main_axis[1]
+
         return projection, main_axis
+
     @staticmethod
     def _windowed_spectral_metric(x,fps,metric,fmin,fmax,window_sec=3.0,):
         """Estimate a dominant spectral peak or spectral centroid per window."""
@@ -519,32 +550,49 @@ class FaceAnalyzer():
 
         return envelope, pd.Series(peak_flags, index=series.index)
 
-    def analyse(self, face_file: Path, landmark_dir: Path, overwrite=False, use_nmf_masks=True):
+    def analyse(
+        self, face_file: Path, landmark_dir: Path, overwrite: bool = False,
+        use_nmf_masks: bool = True,
+        manual_anchor: dict[str, tuple[float, float] | None] | None = None,
+    ):
         out_file = face_file.with_name(face_file.stem + '_rodeoflow.h5')
         out_grid = face_file.with_name(face_file.stem + '_optical_flow_grid.npz')
         if out_file.exists() and not overwrite:
             print(f"{out_file} already analysed, skipping ahead...")
             return
+
+        # Merge FaceConfig defaults with per-video overrides (passing None clears a config anchor)
+        merged_anchors = dict(self.cfg.manual_anchor) if self.cfg.manual_anchor else {}
+        if manual_anchor:
+            for key, coords in manual_anchor.items():
+                if coords is None:
+                    merged_anchors.pop(key, None)
+                else:
+                    merged_anchors[key] = coords
+
         markers_face = load_markers(face_file, key=None)
         video_file = get_video_for_marker(face_file, landmark_dir)
         fps, w, h, cap = video_info(video_file)
         markers_face = confidence_na(self.cfg.conf_thresh, markers_face)
         interpolation_limits = self._interpolation_limits(fps)
 
-        markers_face.loc[:, ['pupil'+str(n+1) for n in range(6)]] = \
-            markers_face.loc[:, ['pupil'+str(n+1) for n in range(6)]].interpolate(
+        markers_face.loc[:, ['pupil' + str(n + 1) for n in range(6)]] = \
+            markers_face.loc[:, ['pupil' + str(n + 1) for n in range(6)]].interpolate(
                 method='linear', limit=interpolation_limits['pupil'])
 
-        # Extracting pupil and eyelid data
         pupil_raw = self._pupilextraction(
-            markers_face[['pupil'+str(n+1) for n in range(6)]].values)
+            markers_face[['pupil' + str(n + 1) for n in range(6)]].values)
         eyelid_dist_raw = pd.Series(dlc_pointdistance2(
             markers_face['eyelid1'], markers_face['eyelid2']), name='EyeLidDist')
 
-        # Define and save face regions
+        # Define and save face regions using merged anchors
         face_masks, face_anchor = self._define_faceregions(
-            markers_face, video_file, face_file, manual_anchor=self.cfg.manual_anchor,
-            base_resolution=self.cfg.base_resolution, faceregions_sizes=self.cfg.faceregions_sizes
+            markers_face,
+            video_file,
+            face_file,
+            manual_anchor=merged_anchors or None,
+            base_resolution=self.cfg.base_resolution,
+            faceregions_sizes=self.cfg.faceregions_sizes,
         )
 
         # Extract motion in face regions
