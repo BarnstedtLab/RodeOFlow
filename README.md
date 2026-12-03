@@ -18,6 +18,7 @@ Comprehensive documentation—including installation instructions and usage exam
   <img src="img/rodeoflow_pupil_blink_saccade_diameter.gif" alt="Pupil dynamics" width="49%" align="middle" />
   <img src="img/rodeoflow_opticalflow_demo_short_560.gif" alt="Optical Flow" width="49%" align="middle" />
 </div>
+
 ## Installation
 The easiest way for installation is to use one of our simple installation scripts which you can download and run for an automatic installation process.
 
