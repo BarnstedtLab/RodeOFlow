@@ -12,8 +12,12 @@ RodeOFlow is a Python toolbox for quantifying facial and body movements in head-
 
 Comprehensive documentation—including installation instructions and usage examples—is available at [rodeoflow.readthedocs.io](https://rodeoflow.readthedocs.io).
 
-![Example behavior](img/103_behaviour.gif)
-
+<div align="center">
+  <img src="img/rodeoflow_overview.gif" alt="Example behavior" width="100%" />
+  <br />
+  <img src="img/rodeoflow_pupil_blink_saccade_diameter.gif" alt="Pupil dynamics" width="49%" align="middle" />
+  <img src="img/rodeoflow_opticalflow_demo_short_560.gif" alt="Optical Flow" width="49%" align="middle" />
+</div>
 ## Installation
 The easiest way for installation is to use one of our simple installation scripts which you can download and run for an automatic installation process.
 
