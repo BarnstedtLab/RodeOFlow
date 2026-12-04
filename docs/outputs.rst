@@ -218,6 +218,13 @@ in image scale between recordings.
    ``PupilDiam``. Check the software version when working with older
    analysis files. The current implementation stores the diameter.
 
+
+.. video:: https://umg.files.academiccloud.de/s/m69N9Dc7icMg7qd/download
+   :width: 100%
+   :autoplay:
+   :loop:
+   :muted:
+
 Rhythmic movement features
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -299,6 +306,12 @@ of local image motion, as illustrated in the example notebook.
 
 Saving vector fields can substantially increase storage requirements
 for long recordings.
+
+.. video:: https://umg.files.academiccloud.de/s/FBmJdbADzgmsNmw/download
+   :width: 100%
+   :autoplay:
+   :loop:
+   :muted:
 
 Body analysis outputs
 ---------------------
