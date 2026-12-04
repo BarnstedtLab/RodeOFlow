@@ -6,6 +6,7 @@ extensions = [
     "sphinx.ext.autodoc",
     "sphinx.ext.napoleon",
     "sphinx.ext.viewcode",
+    "sphinxcontrib.video"
 ]
 
 templates_path = ["_templates"]
