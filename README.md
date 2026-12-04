@@ -13,7 +13,8 @@ RodeOFlow is a Python toolbox for quantifying facial and body movements in head-
 Comprehensive documentation—including installation instructions and usage examples—is available at:
 [Documentation](https://rodeoflow.readthedocs.io/en/latest/) ·
 [Installation](https://rodeoflow.readthedocs.io/en/latest/installation.html) ·
-[Example notebook](demos/rodeoflow_demo_complete_runthrough.ipynb) ·
+[Quick start](demos/rodeoflow_demo_quickstart.ipynb) ·
+[Complete walkthrough](demos/rodeoflow_demo_complete_runthrough.ipynb) ·
 [API reference](https://rodeoflow.readthedocs.io/en/latest/api.html)
 
 <div align="center">
@@ -24,24 +25,36 @@ Comprehensive documentation—including installation instructions and usage exam
 </div>
 
 ## Try RodeOFlow
-New to RodeOFlow? We provide a step-by-step Jupyter notebook that walks you through the complete analysis of a 30-second example recording of a head-fixed mouse, from the original videos to synchronised behavioural measurements and visualisations.
+
+New to RodeOFlow? We provide two Jupyter notebooks using the same 30-second example recording of a head-fixed mouse, with synchronised face and body videos.
 
 ### Getting started
+
 1. [Install RodeOFlow](#installation) following the instructions below.
-2. Download the [demo notebook and example recordings](demos/).
-3. Open the [Jupyter notebook](demos/rodeoflow_demo_complete_runthrough.ipynb) and follow the instructions.
+2. Download the [demo notebooks and example recordings](demos/).
+3. Open either notebook in Jupyter using the `rodeoflow` environment.
 
-The notebook demonstrates how to:
+### [Quick start](demos/rodeoflow_demo_quickstart.ipynb)
 
-- Prepare video recordings, including cropping and adjusting camera orientation.
+Try the core RodeOFlow workflow in four function calls.
+
 - Track facial and body landmarks using pretrained models.
-- Inspect tracking results and manually adjust facial regions when necessary.
 - Extract facial movements, pupil measurements and locomotor parameters.
-- Generate a behavioural movie with synchronised video and movement traces.
+- Preview synchronised videos with facial optical flow, body landmarks and movement traces.
+
+### [Complete walkthrough](demos/rodeoflow_demo_complete_runthrough.ipynb)
+
+Follow the complete analysis step by step and learn how to adapt the workflow to your own recordings.
+
+- Prepare recordings, including trimming, cropping and adjusting camera orientation.
+- Inspect tracking results and manually adjust facial anchors when necessary.
+- Extract, load and interpret behavioural measurements.
+- Generate a behavioural movie with synchronised videos and movement traces.
 
 Additional examples illustrate how to explore facial rhythms, gait and coordination between facial movements and locomotion, following analyses presented in the accompanying manuscript.
 
-The notebook is preconfigured for the supplied example recordings and can be adapted to your own face recordings, body recordings or synchronised recordings from both cameras.
+The complete walkthrough supports face recordings, body recordings and synchronised recordings from both cameras.
+
 
 ## Installation
 The easiest way for installation is to use one of our simple installation scripts which you can download and run for an automatic installation process.
