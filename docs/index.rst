@@ -8,10 +8,11 @@ It combines pretrained pose estimation models, region-specific dense
 optical flow and kinematic analysis to extract behavioural measurements
 and investigate their coordination over time.
 
-.. image:: ../img/rodeoflow_overview.gif
-   :alt: Example of synchronised facial and body movement tracking with RodeOFlow
+.. video:: https://umg.files.academiccloud.de/s/EnGSDdzMJMRAMJS/download
    :width: 100%
-   :align: center
+   :autoplay:
+   :loop:
+   :muted:
 
 
 Getting started
