@@ -3,54 +3,93 @@ from tqdm import tqdm
 from pathlib import Path
 
 def flip_vid(vid_orig, horizontal=False, vertical=False):
-    cap = cv2.VideoCapture(vid_orig)
-    frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = int(cap.get(cv2.CAP_PROP_FPS))
-    vidlength = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    vid_flipped_name = (vid_orig[:-4]+'_flipped.mp4')
-    if Path(vid_flipped_name).exists():
-        print("video already flipped, skipping...")
-        return vid_flipped_name
-    vid_flipped = cv2.VideoWriter(vid_flipped_name, cv2.VideoWriter_fourcc(*"mp4v"),
-                                  fps, (frame_width, frame_height))
-    
-    print(f'Flipping video {vid_orig}')
-    with tqdm(total=vidlength) as pbar:
-        while cap.isOpened():
-            ret, current_frame = cap.read()
-            if current_frame is None:
-                break
-            if horizontal:
-                current_frame = cv2.flip(current_frame, 1)
-            if vertical:
-                current_frame = cv2.flip(current_frame, 0)
-            vid_flipped.write(current_frame)
-            pbar.update(1)
-
-    return vid_flipped_name
+    vid_orig = Path(vid_orig)
+    output = vid_orig.with_name(vid_orig.stem + "_flipped.mp4")
+    # Reuse an existing flipped video.
+    if output.exists():
+        print("Video already flipped, skipping...")
+        return str(output)
+    # Read the original video properties.
+    cap = cv2.VideoCapture(str(vid_orig))
+    if not cap.isOpened():
+        cap.release()
+        raise IOError(f"Could not open video: {vid_orig}")
+    try:
+        frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        vidlength = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        # Preserve the original frame dimensions and frame rate.
+        vid_flipped = cv2.VideoWriter(
+            str(output), cv2.VideoWriter_fourcc(*"mp4v"), fps, (frame_width, frame_height))
+        try:
+            if not vid_flipped.isOpened():
+                raise IOError(f"Could not create flipped video: {output}")
+            print(f"Flipping video {vid_orig}")
+            with tqdm(total=vidlength) as pbar:
+                while True:
+                    ok, current_frame = cap.read()
+                    if not ok:
+                        break
+                    # Flip the image along the selected axis or axes.
+                    if horizontal:
+                        current_frame = cv2.flip(current_frame, 1)
+                    if vertical:
+                        current_frame = cv2.flip(current_frame, 0)
+                    vid_flipped.write(current_frame)
+                    pbar.update(1)
+        finally:
+            vid_flipped.release()
+    finally:
+        cap.release()
+    return str(output)
 
 def crop_vid(vid_orig, crop):
-    crop = [int(c) for c in crop]  # ensuring only integers in list
-    cap = cv2.VideoCapture(vid_orig)
-    frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = int(cap.get(cv2.CAP_PROP_FPS))
-    vidlength = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    vid_cropped = cv2.VideoWriter(vid_orig[:-4]+'_cropped.mp4', cv2.VideoWriter_fourcc(*"mp4v"),
-                                  fps, (frame_width, frame_height))
-    
-    print('Cropping video...')
-    with tqdm(total=vidlength) as pbar:
-        while cap.isOpened():
-            _, current_frame = cap.read()
-            if current_frame is None:
-                break
-            cropped_frame = current_frame[crop[0]:crop[1], crop[2]:crop[3]]
-            vid_cropped.write(cropped_frame)
-            pbar.update(1)
+    vid_orig = Path(vid_orig)
+    output = vid_orig.with_name(vid_orig.stem + "_cropped.mp4")
+    top, bottom, left, right = [int(c) for c in crop]
+    # Read the original video properties.
+    cap = cv2.VideoCapture(str(vid_orig))
+    if not cap.isOpened():
+        cap.release()
+        raise IOError(f"Could not open video: {vid_orig}")
 
-    return vid_orig[:-4]+'_cropped.mp4'
+    try:
+        frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        vidlength = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+        # Check that the crop boundaries lie within the original frame.
+        if not (0 <= top < bottom <= frame_height and 0 <= left < right <= frame_width):
+            raise ValueError(
+                f"Invalid crop boundaries {crop} for a video of size "
+                f"{frame_width} × {frame_height} pixels.")
+        # Use the dimensions of the cropped frames for the output video.
+        width = right - left
+        height = bottom - top
+        if width % 2 or height % 2:
+            raise ValueError("Please select an even crop width and height for MP4 encoding.")
+        # Preserve the original frame rate, including fractional frame rates.
+        vid_cropped = cv2.VideoWriter(
+            str(output), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+        try:
+            if not vid_cropped.isOpened():
+                raise IOError(f"Could not create cropped video: {output}")
+            print("Cropping video...")
+            with tqdm(total=vidlength) as pbar:
+                while True:
+                    ok, current_frame = cap.read()
+                    if not ok:
+                        break
+                    cropped_frame = current_frame[top:bottom, left:right]
+                    vid_cropped.write(cropped_frame)
+                    pbar.update(1)
+        finally:
+            vid_cropped.release()
+    finally:
+        cap.release()
+    return str(output)
 
 def get_video_for_marker(marker_file: Path, dlc_dir: Path):
         VIDEO_EXTS = (".mp4", ".avi", ".mov", ".mkv", ".m4v")

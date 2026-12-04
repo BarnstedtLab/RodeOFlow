@@ -1,142 +1,260 @@
 Installation
 ============
 
-RodeOFlow can be installed in a Conda environment on Linux, Windows or MacOS.
-A full container (Singularity / Apptainer) installation for easy access to GPU-accelerated Farneback optical flow via cuda on NVIDIA GPUs is also being
-prepared.
+RodeOFlow can be installed on Linux, macOS and Windows using Conda.
+For most users, we recommend using one of the installation scripts provided below.
+
+Once installed, you can follow the :doc:`tutorial` to analyse the supplied
+example recordings or your own videos.
 
 Requirements
 ------------
 
-For the Conda installation, you need Git and Conda (Miniforge or Anaconda).
+Before installing RodeOFlow, make sure the following are available on your system:
 
-Automatic installation via installation scripts
-------------------------------------------------
-The easiest way for installation is to use one of our installation scripts which you can download and run for an automatic installation process.
+- `Conda <https://docs.conda.io/>`_, for example through Miniforge or Anaconda.
+- `Git <https://git-scm.com/>`_.
 
-The installation scripts will automatically setup a conda environment and install all packages required to run RodeOFlow.
-Please note that lightning-pose inference will not work on macOS or windows.
-Please make sure you have the requirements installed before running the scripts.
+An internet connection is required to install the software and download
+the pretrained tracking models on first use.
 
-Download one of the following files depending on your OS (Right-click -> **Save link as...**):
+Hardware and operating system
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- `Linux installer script <https://raw.githubusercontent.com/BarnstedtLab/RodeOFlow/master/installer_linux.sh?raw=true>`_
-- `macOS installer script <https://raw.githubusercontent.com/BarnstedtLab/RodeOFlow/master/installer_macos.sh?raw=true>`_
-- `Windows installer script <https://raw.githubusercontent.com/BarnstedtLab/RodeOFlow/master/installer_windows.ps1?raw=true>`_
+RodeOFlow supports different tracking and optical flow methods depending
+on your operating system and hardware.
 
-After downloading to ``/path/to/installer_*``, you can execute the script using one of the following commands:
+.. list-table::
+   :header-rows: 1
+   :widths: 40 20 20 20
 
-MacOs:
+   * - Method
+     - Linux
+     - macOS
+     - Windows
+   * - DeepLabCut
+     - Yes
+     - Yes
+     - Yes
+   * - Lightning Pose
+     - Yes
+     - No
+     - No
+   * - DIS optical flow (CPU)
+     - Yes
+     - Yes
+     - Yes
+
+A GPU is recommended for faster pose estimation. Dense optical flow can
+be computed on the CPU using DIS.
+
+.. note::
+
+   Lightning Pose inference is currently supported only on Linux in
+   RodeOFlow. On macOS and Windows, select DeepLabCut for body tracking.
+
+Automatic installation (recommended)
+-------------------------------------
+
+The installation scripts create a Conda environment named ``rodeoflow``
+and install RodeOFlow and its dependencies.
+
+Download the installer for your operating system by right-clicking the
+appropriate link and selecting **Save link as...**
+
+- `Linux installer <https://raw.githubusercontent.com/BarnstedtLab/RodeOFlow/master/installer_linux.sh>`_
+- `macOS installer <https://raw.githubusercontent.com/BarnstedtLab/RodeOFlow/master/installer_macos.sh>`_
+- `Windows installer <https://raw.githubusercontent.com/BarnstedtLab/RodeOFlow/master/installer_windows.ps1>`_
+
+Open a terminal and navigate to the folder containing the downloaded
+installer. Run the command for your operating system.
+
+**Linux**
 
 .. code-block:: bash
 
-   bash /path/to/installer_macos.sh
+   bash installer_linux.sh
 
-Linux:
+**macOS**
 
 .. code-block:: bash
 
-   bash /path/to/installer_linux.sh
+   bash installer_macos.sh
 
-Windows:
+**Windows (PowerShell)**
 
 .. code-block:: powershell
 
-   bash .\path\to\installer_windows.ps1
+   .\installer_windows.ps1
 
-
-After the installation has completed, you can activate the rodeoflow conda environment via:
+After installation, activate the environment.
 
 .. code-block:: bash
 
    conda activate rodeoflow
 
+You can now skip the manual installation instructions and proceed to
+:ref:`check-installation`.
 
-Manual installation via conda environment setup
-------------------------------------------------
+Manual installation
+-------------------
 
-Clone the repository and enter its folder:
+Alternatively, you can create the Conda environment and install RodeOFlow
+manually.
+
+Download the repository
+~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: bash
 
    git clone https://github.com/BarnstedtLab/RodeOFlow.git
    cd RodeOFlow
 
-On Linux:
+Create the Conda environment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Run the command corresponding to your operating system.
+
+**Linux**
 
 .. code-block:: bash
 
-   conda env create -f environment_setup_linux.yaml
-   conda activate rodeoflow
+   conda env create -f environment/environment_setup_linux.yaml
 
-On Windows:
+**macOS**
 
 .. code-block:: bash
 
-   conda env create -f environment_setup_windows.yaml
+   conda env create -f environment/environment_setup_macos.yaml
+
+**Windows**
+
+.. code-block:: powershell
+
+   conda env create -f environment/environment_setup_windows.yaml
+
+Activate the environment.
+
+.. code-block:: bash
+
    conda activate rodeoflow
 
 Install DeepLabCut
-------------------
+~~~~~~~~~~~~~~~~~~
 
-RodeOFlow uses DeepLabCut with its PyTorch backend. If DeepLabCut is not
-already installed in the environment, install the pre-release version:
+RodeOFlow uses the PyTorch backend of DeepLabCut. If DeepLabCut is
+not already installed in the environment, install it using:
 
 .. code-block:: bash
 
-   python -m pip install --pre deeplabcut
+   python -m pip install deeplabcut==3.0.2
 
 Install RodeOFlow
------------------
+~~~~~~~~~~~~~~~~~
 
-Install RodeOFlow from GitHub:
+From the root directory of the downloaded repository, run:
 
 .. code-block:: bash
 
-   python -m pip install "git+https://github.com/BarnstedtLab/RodeOFlow.git" --no-deps
+   python -m pip install . --no-deps
 
-The ``--no-deps`` option assumes that you created the Conda environment above
-and installed DeepLabCut. If you use an existing environment, install the
-dependencies required by the tracking and optical-flow engines you plan to
-use. Installing RodeOFlow without ``--no-deps`` installs the dependencies
-listed in the package metadata, but does not replace the separate
-DeepLabCut, PyTorch, or CUDA-enabled OpenCV setup.
+The ``--no-deps`` option assumes that the required dependencies have
+already been installed through the Conda environment and the DeepLabCut
+installation above.
 
-Dense optical flow options
---------------------------
+.. tip::
 
-The CUDA-accelerated Farneback option requires a compatible NVIDIA driver and
-an OpenCV build compiled with CUDA support. Installing CUDA-enabled PyTorch
-does not enable CUDA in OpenCV.
+   If you plan to modify the RodeOFlow source code, you can install
+   the package in editable mode.
 
-If you do not have a compatible CUDA-enabled OpenCV build, use DIS optical
-flow on the CPU.
+   .. code-block:: bash
 
-Optional: Docker with GPU-accelerated Farneback
------------------------------------------------
+      python -m pip install -e . --no-deps
 
-A RodeOFlow Docker image with CUDA-enabled OpenCV is being prepared. It is
-intended for users who want GPU-accelerated Farneback without building
-CUDA-enabled OpenCV themselves.
+   Changes to the Python source files will then be available without
+   reinstalling the package. Restart your Python session or Jupyter
+   kernel after making changes.
 
-GPU access from Docker requires an NVIDIA GPU and compatible driver on the
-host, Docker, and the NVIDIA Container Toolkit. The container must be started
-with GPU access enabled, typically using the ``--gpus all`` option. The
-container image must include the CUDA-enabled OpenCV build.
-
-The image name, tested platform requirements, and exact run command will be
-added here once the container has been tested and published. Until then, use
-the Conda installation above and DIS optical flow on the CPU if you do not
-already have CUDA-enabled OpenCV.
+.. _check-installation:
 
 Check the installation
 ----------------------
 
-Confirm that Python can import the main RodeOFlow functions:
+Activate the environment and check that Python can import the four
+main RodeOFlow functions.
 
 .. code-block:: bash
 
+   conda activate rodeoflow
    python -c "from rodeoflow import pose_face, pose_body, analyse_face, analyse_body; print('RodeOFlow import successful')"
 
-This confirms that the main functions and their import dependencies are
-available. It does not confirm that OpenCV can use CUDA.
+If the installation was successful, you should see:
+
+.. code-block:: text
+
+   RodeOFlow import successful
+
+This confirms that the main functions can be imported. Individual
+tracking and optical flow methods may have additional hardware or
+software requirements.
+
+Optional dependencies
+---------------------
+
+Jupyter Notebook
+~~~~~~~~~~~~~~~~
+
+To run the example notebook, install JupyterLab and the Python kernel
+in the ``rodeoflow`` environment.
+
+.. code-block:: bash
+
+   conda activate rodeoflow
+   python -m pip install jupyterlab ipykernel
+
+For interactive selection of facial anchor points, you can additionally
+install:
+
+.. code-block:: bash
+
+   python -m pip install ipympl ipywidgets
+
+Restart Jupyter after installing these packages.
+
+Video export
+~~~~~~~~~~~~
+
+The example notebook can generate a behavioural movie showing the
+original video frames alongside the extracted movement traces.
+
+Video export requires FFmpeg with support for the ``libx264`` encoder.
+If a compatible FFmpeg installation is unavailable, the notebook can
+also use the executable provided by ``imageio-ffmpeg``.
+
+.. code-block:: bash
+
+   python -m pip install imageio-ffmpeg
+
+You can skip video export and still run the tracking, analysis and
+plotting sections of the notebook.
+
+GPU-accelerated optical flow
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+RodeOFlow supports CUDA-accelerated Farneback optical flow on compatible
+NVIDIA GPUs. This requires an appropriate NVIDIA driver and an OpenCV
+installation compiled with CUDA support.
+
+Installing a CUDA-enabled version of PyTorch does not enable CUDA
+support in OpenCV.
+
+For most users, we recommend starting with DIS optical flow, which runs
+on the CPU and does not require a CUDA-enabled OpenCV installation.
+
+Next steps
+----------
+
+- Follow the :doc:`tutorial` for a complete analysis of the example recordings.
+- See the :doc:`quickstart` for short Python examples.
+- Consult the :doc:`api` for available functions and parameters.
+- See :doc:`troubleshooting` if you encounter installation or processing errors.
