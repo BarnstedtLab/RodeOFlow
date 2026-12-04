@@ -10,7 +10,11 @@
 
 RodeOFlow is a Python toolbox for quantifying facial and body movements in head-fixed mice. It combines pose estimation, dense optical flow, and kinematic analysis to extract synchronized movement features from video.
 
-Comprehensive documentation—including installation instructions and usage examples—is available at [rodeoflow.readthedocs.io](https://rodeoflow.readthedocs.io).
+Comprehensive documentation—including installation instructions and usage examples—is available at:
+[Documentation](https://rodeoflow.readthedocs.io/en/latest/) ·
+[Installation](https://rodeoflow.readthedocs.io/en/latest/installation.html) ·
+[Example notebook](demos/rodeoflow_demo_complete_runthrough.ipynb) ·
+[API reference](https://rodeoflow.readthedocs.io/en/latest/api.html)
 
 <div align="center">
   <img src="img/rodeoflow_overview.gif" alt="Example behavior" width="100%" />
@@ -18,6 +22,27 @@ Comprehensive documentation—including installation instructions and usage exam
   <img src="img/rodeoflow_pupil_blink_saccade_diameter.gif" alt="Pupil dynamics" width="49%" align="middle" />
   <img src="img/rodeoflow_opticalflow_demo_short_560.gif" alt="Optical Flow" width="49%" align="middle" />
 </div>
+
+## Try RodeOFlow
+New to RodeOFlow? We provide a step-by-step Jupyter notebook that walks you through the complete analysis of a 30-second example recording of a head-fixed mouse, from the original videos to synchronised behavioural measurements and visualisations.
+
+### Getting started
+1. [Install RodeOFlow](#installation) following the instructions below.
+2. Download the [demo notebook and example recordings](demos/).
+3. Open the [Jupyter notebook](demos/rodeoflow_demo_complete_runthrough.ipynb) and follow the instructions.
+
+The notebook demonstrates how to:
+
+- Prepare video recordings, including cropping and adjusting camera orientation.
+- Track facial and body landmarks using pretrained models.
+- Inspect tracking results and manually adjust facial regions when necessary.
+- Extract facial movements, pupil measurements and locomotor parameters.
+- Generate a behavioural movie with synchronised video and movement traces.
+
+Additional examples illustrate how to explore facial rhythms, gait and coordination between facial movements and locomotion, following analyses presented in the accompanying manuscript.
+
+The notebook is preconfigured for the supplied example recordings and can be adapted to your own face recordings, body recordings or synchronised recordings from both cameras.
+
 ## Installation
 The easiest way for installation is to use one of our simple installation scripts which you can download and run for an automatic installation process.
 
@@ -173,8 +198,10 @@ RodeOFlow uses [DeepLabCut](https://github.com/DeepLabCut/DeepLabCut), [Lightnin
 
 ## Contributors
 
-RodeOFlow is under active development. We welcome feedback, ideas, and community contributions.
+RodeOFlow is under active development. We welcome feedback, suggestions and contributions from the community.
 
-We thank our collaborators Tobias Ackels and Anantu Sunil (University of Bonn), Irina Dudanova (University of Würzburg), Sonja Blumenstock (UCSD), Janelle Pakan (LIN Magdeburg), Emilie Macé (UMG Göttingen), Simon Musall (RWTH Aachen), Jan Gründemann (DZNE Bonn), Yangfan Peng (Charité Berlin), Ricardo Paricio-Montesinos (DZNE Bonn), Sanja Mikulovic (LIN Magdeburg), Petra Mocellin (LIN Magdeburg), Liudmila Sosulina (LIN Magdeburg), and Falko Fuhrmann (DZNE Bonn) for generously sharing their data, which helped improve our pretrained models.
+We thank our collaborators Tobias Ackels and Anantu Sunil (University of Bonn), Irina Dudanova (University of Würzburg), Sonja Blumenstock (UCSD), Janelle Pakan (LIN Magdeburg), Emilie Macé (UMG Göttingen), Simon Musall (RWTH Aachen), Jan Gründemann (DZNE Bonn), Yangfan Peng (Charité Berlin), Ricardo Paricio-Montesinos (DZNE Bonn), Sanja Mikulovic (LIN Magdeburg), Petra Mocellin (LIN Magdeburg), Liudmila Sosulina (LIN Magdeburg), Martin Fuhrmann (DZNE Bonn) and Andrea Burgalossi (University of Tübingen) for generously sharing video recordings that contributed to the development and refinement of our pretrained keypoint detection models.
 
-We are also grateful to Nick del Grosso and Sangeetha Nandakumar (iBOTS iBehave Bonn) for their support and Python expertise during the early development of the package.
+We also thank Yangfan Peng and Michael El-Baz (Northwestern University) for their insightful comments and discussions during the preparation of the accompanying manuscript.
+
+We are grateful to Nick del Grosso and Sangeetha Nandakumar (iBOTS, iBehave Bonn) for their support and Python expertise during the early development of RodeOFlow.
