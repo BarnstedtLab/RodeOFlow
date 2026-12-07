@@ -557,5 +557,5 @@ class NMFBuilder:
         pdf_path = out_dir / f"{video_path.stem}_nose_whiskerpad_footprints.pdf"
 
         plt.savefig(png_path, format='png', bbox_inches='tight', pad_inches=0.0, dpi=300)
-        plt.savefig(pdf_path, format='pdf', bbox_inches='tight', pad_inches=0.0, dpi=300)
+        #plt.savefig(pdf_path, format='pdf', bbox_inches='tight', pad_inches=0.0, dpi=300)
         plt.close(fig)
