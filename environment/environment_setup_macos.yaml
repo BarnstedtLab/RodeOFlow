@@ -1,30 +1,17 @@
 name: rodeoflow
 channels:
-  - pytorch
   - conda-forge
-  - defaults
 dependencies:
   - python=3.10
-  - numpy=1.26.4
+  - pip
   - h5py
   - pytables>=3.9.2
   - ffmpeg
   - scipy
   - pandas
-  - pytorch::pytorch
-  - pytorch::torchvision
-  - pytorch::torchaudio
-  - pip
+  - pyocclient
   - pip:
-      - transformers<4.44
-      - pyocclient
-      # Lightning Pose
-      - fiftyone
-      - hydra-core
-      - omegaconf
-      - imgaug
-      - kaleido
-      - kornia
-      - lightning
-      - matplotlib
-      - moviepy==1.0.3
+      - torch==2.6.0
+      - torchvision==0.21.0
+      - lightning-pose==2.5.0
+      - deeplabcut==3.0.2
