@@ -74,6 +74,7 @@ If you do not have `conda` installed yet, download [Miniforge](https://conda-for
 ```bash
 conda create -n rodeoflow -c conda-forge python=3.12 ffmpeg uv -y
 conda activate rodeoflow
+pip install uv
 ```
 
 > **Windows with NVIDIA GPU only:** Default PyTorch on Windows is CPU-only. Install CUDA-enabled PyTorch first before installing RodeOFlow:
