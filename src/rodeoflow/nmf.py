@@ -464,7 +464,7 @@ class NMFBuilder:
             'Nose': plt.cm.viridis,
             'Whiskerpad': plt.cm.magma,
             'Mouth': plt.cm.viridis,
-            'Chin': plt.cm.magma,
+            'Cheek': plt.cm.magma,
         }
         # Evenly spaced contour levels matching the 3–4 smooth concentric rings
         contour_levels = [0.22, 0.45, 0.70]
@@ -476,6 +476,8 @@ class NMFBuilder:
                     continue
 
                 region_name = label_map[nmf_idx]
+                if region_name == 'Chin':
+                    region_name = 'Cheek'
                 if region_name not in cmap_dict:
                     continue
 
