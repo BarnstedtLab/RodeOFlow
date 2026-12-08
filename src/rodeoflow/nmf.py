@@ -250,7 +250,7 @@ class NMFBuilder:
             if match != -1:
                 print(f"  -> Keypoint {r_idx} successfully matched to NMF Component {match}")
             else:
-                print(f"  -> Warning: Keypoint {r_idx} FAILED to match. Falling back to original mask.")
+                print(f"  -> Warning: Keypoint {r_idx} FAILED to match. Falling back to original (geometric) mask.")
 
         # Ensure we only map keys that actually exist in the keypoints list
         base_labels = ["Nose", "Whiskerpad", "Mouth", "Chin"]
@@ -476,7 +476,6 @@ class NMFBuilder:
                     continue
 
                 region_name = label_map[nmf_idx]
-                print(region_name)
                 if region_name not in cmap_dict:
                     continue
 
