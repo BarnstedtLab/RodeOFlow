@@ -21,15 +21,19 @@ and investigate their coordination over time.
 Getting started
 ---------------
 
-New to RodeOFlow?
+**Try RodeOFlow in your browser.**
+`Open the demo notebook in Google Colab <https://colab.research.google.com/drive/1FyT9ofImJML1hFvnrUUjMZhHU_uWslvb>`__.
 
-1. Follow the :doc:`installation` instructions.
-2. Work through the :doc:`tutorial` using the supplied example recordings.
-3. Explore the extracted measurements in :doc:`outputs`.
+**Run RodeOFlow locally.**
+Follow the :doc:`installation` instructions, then choose a guide:
 
-For a concise introduction to the main Python functions, see the
-:doc:`quickstart`.
+- :doc:`Quickstart <quickstart>` — Run the core face and body analysis
+  in four Python calls.
+- :doc:`Complete walkthrough <tutorial>` — Follow the full workflow
+  with the supplied example recordings, from video preparation to
+  visualising the results.
 
+See :doc:`outputs` for a guide to the measurements RodeOFlow saves.
 The source code is available on
 `GitHub <https://github.com/BarnstedtLab/RodeOFlow>`_.
 
