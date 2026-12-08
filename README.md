@@ -9,6 +9,8 @@
 </p>
 
 [![bioRxiv preprint](https://img.shields.io/badge/bioRxiv-Preprint-B31B1B)](https://doi.org/10.64898/2026.12.04.770214)
+[![RodeOFlow documentation](https://img.shields.io/badge/Docs-Read%20the%20Docs-007E8A)](https://rodeoflow.readthedocs.io/en/latest/)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1FyT9ofImJML1hFvnrUUjMZhHU_uWslvb)
 
 RodeOFlow is a Python toolbox for quantifying facial and body movements in head-fixed mice. It combines pose estimation, dense optical flow, and kinematic analysis to extract synchronized movement features from video.
 
