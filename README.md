@@ -61,83 +61,68 @@ The complete walkthrough supports face recordings, body recordings and synchroni
 
 
 ## Installation
-The easiest way for installation is to use one of our simple installation scripts which you can download and run for an automatic installation process.
 
-The installation scripts will automatically setup a conda environment and install all packages required to run RodeOFlow.
-Please note that lightning-pose inference will not work on macOS.
-Since the installation scripts depend on conda, please make sure to have conda available on your system before running the scripts.
+RodeOFlow supports Linux, macOS, and Windows on Python 3.10–3.12 (Python 3.10 recommended).
+Select one of the three installation methods listed below.
 
-Download one of the following files depending on your OS (Right-click -> **Save link as...**):
-* [Linux installer script](https://raw.githubusercontent.com/BarnstedtLab/RodeOFlow/dev/installer_linux.sh?raw=true)
-* [macOS installer script](https://raw.githubusercontent.com/BarnstedtLab/RodeOFlow/dev/installer_macos.sh?raw=true)
-* [Windows installer script](https://raw.githubusercontent.com/BarnstedtLab/RodeOFlow/dev/installer_windows.ps1?raw=true)
+### 1. Conda (Recommended)
 
-After downloading, you just need to run one of the following commands (depending on your OS):
+Creates an isolated Python 3.12 environment named `rodeoflow` with `ffmpeg` included and uses [`uv`](https://docs.astral.sh/uv/) for fast dependency resolution.
 
-Linux:
+If you do not have `conda` installed yet, download [Miniforge](https://conda-forge.org/download/).
 
 ```bash
-bash /path/to/installer_linux.sh 
-```
-
-MacOs:
-
-```bash
-bash /path/to/installer_macos.sh 
-```
-
-Windows:
-
-```powershell
-.\path\to\installer_windows.ps1
-```
-
-The installed conda environment can then be activated via (same for all OS):
-
-```bash
-conda activate rodeoflow 
-```
-
-
-**Alternatively**, you can setup the Conda environments yourself using our environment definition files by following our following instructions:
-
-Download one of the following conda environment definition files depending on your OS (Right-click -> **Save link as...**):
-- [Linux environment file](https://github.com/BarnstedtLab/RodeOFlow/blob/dev/environment/environment_setup_linux.yaml?raw=true)
-- [macOS environment file](https://github.com/BarnstedtLab/RodeOFlow/blob/dev/environment/environment_setup_macos.yaml?raw=true)
-- [Windows environment file](https://github.com/BarnstedtLab/RodeOFlow/blob/dev/environment/environment_setup_windows.yaml?raw=true)
-
-
-
-Create and activate a Conda environment using the setup file for your operating system.
-
-Linux:
-
-```bash
-conda env create -f environment_setup_linux.yaml
+conda create -n rodeoflow -c conda-forge python=3.12 ffmpeg uv -y
 conda activate rodeoflow
 ```
 
-Windows:
+> **Windows with NVIDIA GPU only:** Default PyTorch on Windows is CPU-only. Install CUDA-enabled PyTorch first before installing RodeOFlow:
+> ```bash
+> uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+> ```
+
+Install RodeOFlow:
 
 ```bash
-conda env create -f environment_setup_windows.yaml
+uv pip install git+https://github.com/BarnstedtLab/RodeOFlow.git@master
+```
+
+### 2. pip / uv (Existing Environment or Google Colab)
+
+In an active Python 3.10–3.12 environment:
+
+```bash
+pip install uv
+uv pip install git+https://github.com/BarnstedtLab/RodeOFlow.git@master
+```
+
+On Google Colab:
+
+```python
+!uv pip install --system git+https://github.com/BarnstedtLab/RodeOFlow.git@master
+```
+
+### 3. git clone (for developers)
+
+Clone the repository and install in editable mode (`-e`) so local code changes take effect immediately after restarting Python or your Jupyter kernel:
+
+```bash
+git clone https://github.com/BarnstedtLab/RodeOFlow.git
+cd RodeOFlow
+conda create -n rodeoflow -c conda-forge python=3.12 ffmpeg uv -y
 conda activate rodeoflow
+uv pip install -e .
 ```
 
+### Check the installation
 
-DeepLabCut uses its PyTorch backend in this toolbox. If it is not already installed in your environment, install it with:
+Verify that Python can import the four main RodeOFlow functions:
 
 ```bash
-python -m pip install --pre deeplabcut
+python -c "from rodeoflow import pose_face, pose_body, analyse_face, analyse_body; print('RodeOFlow import successful')"
 ```
 
-Install RodeOFlow from GitHub:
-
-```bash
-python -m pip install git+https://github.com/BarnstedtLab/RodeOFlow.git --no-deps
-```
-
-The `--no-deps` option assumes that the required dependencies are installed through the Conda environment and the DeepLabCut step above. If you are installing into an environment without those dependencies, omit `--no-deps`.
+For optional Jupyter dependencies (`jupyterlab`, `ipykernel`, `ipympl`, `ipywidgets`) and troubleshooting, see the [Installation documentation](https://rodeoflow.readthedocs.io/en/latest/installation.html).
 
 ## Workflow
 

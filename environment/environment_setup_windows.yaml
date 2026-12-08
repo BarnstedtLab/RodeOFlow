@@ -7,21 +7,19 @@ dependencies:
   - python=3.10
   
   # Pull explicitely from pytorch channel (nvidia channel got deprecated)
-  - pytorch::pytorch
+  - pytorch::pytorch=2.5.1
   - pytorch::torchvision
-  - pytorch::torchaudio
   - pytorch::pytorch-cuda=12.4
   
   # Conda-forge
-  - numpy=1.26.4
+  - numpy
   - h5py
   - pytables>=3.9.2
   - ffmpeg
   - scipy
   - pandas
-  - transformers<4.44
-  - pyocclient
 
   - pip
   - pip:
-      - lightning-pose==1.8.1
+    - lightning-pose==2.5.0
+    - deeplabcut==3.0.2

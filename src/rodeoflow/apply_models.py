@@ -271,10 +271,13 @@ class KeypointEngine(ABC):
 
 
 class LPDetector(KeypointEngine):
-    def __init__(self, model_cfg_path, model_path):
-        self.cfg = self.load_model_cfg(model_cfg_path)
-        self.model_path = model_path
+    def __init__(self, model_cfg_path, model_path=None):
+        self.model_cfg_path = Path(model_cfg_path)
+        self.model_path = Path(model_path) if model_path is not None else None
+        self.model_dir = self.model_cfg_path.parent
         self.device = get_device()
+        self._model = None
+        torch.set_float32_matmul_precision("high")
         print(f"using device: {self.device}")
 
     def load_model_cfg(self, model_cfg_path):
@@ -283,6 +286,55 @@ class LPDetector(KeypointEngine):
         cfg.model.backbone = cfg.model.get("backbone", "resnet50")
         cfg.model.pretrained = False
         return cfg
+
+    def _pick_reader(self):
+        forced = os.environ.get("LP_VIDEO_READER")  # "dali" or "opencv" to override
+        if forced:
+            return forced
+        return "opencv"  # safe default
+
+    def _get_model(self):
+        '''
+        Load the LP model from the config and checkpoint.
+        If self.model_path is provided, it will be used as the checkpoint; otherwise, the latest .ckpt in the model_dir will be used.
+        The model is cached in self._model to avoid reloading.
+
+        We need this fucntion since to keep the model download folder structure compatible with LP, we have to symlink/copy the .ckpt into the expected subfolder.
+        '''
+        if self._model is None:
+            from lightning_pose.api.model import Model
+
+            model = Model.from_dir(model_dir=self.model_dir)  # checkpoint not loaded yet
+            model_name = model.cfg.model.model_name
+
+            # 1) explicit weights file/dir, 2) .ckpt next to config.yaml
+            src = None
+            if self.model_path is not None:
+                p = Path(self.model_path)
+                if p.is_file():
+                    src = p
+                elif p.is_dir():
+                    cands = sorted(p.glob("*.ckpt"))
+                    src = cands[-1] if cands else None
+            if src is None:
+                cands = sorted(self.model_dir.glob("*.ckpt"))  # non-recursive
+                src = cands[-1] if cands else None
+            if src is None:
+                raise FileNotFoundError(
+                    f"No .ckpt found (model_path={self.model_path}, model_dir={self.model_dir})"
+                )
+
+            ckpt_dir = self.model_dir / "tb_logs" / model_name / "version_1" / "checkpoints"
+            if not any(ckpt_dir.glob("*.ckpt")):
+                ckpt_dir.mkdir(parents=True, exist_ok=True)
+                target = ckpt_dir / src.name
+                try:
+                    target.symlink_to(src.resolve())
+                except OSError:
+                    shutil.copy2(src, target)
+
+            self._model = model
+        return self._model
 
     def lp_csv_to_dlc_h5(self, csv_path, out_h5=None, scorer_name="heatmap_tracker"):
         raw = pd.read_csv(csv_path, dtype=str, low_memory=False)
@@ -302,7 +354,7 @@ class LPDetector(KeypointEngine):
         df["scorer"] = pd.to_numeric(df["scorer"], errors="coerce")
         df = df.set_index("scorer").rename_axis("frame")
         df = df[keep_cols].apply(pd.to_numeric, errors="coerce")
-        df.columns = pd.MultiIndex.from_tuples(pred_cols, names=["scorer","bodyparts","coords"])
+        df.columns = pd.MultiIndex.from_tuples(pred_cols, names=["scorer", "bodyparts", "coords"])
 
         if out_h5 is None:
             out_h5 = Path(csv_path).with_suffix(".h5")
@@ -317,39 +369,42 @@ class LPDetector(KeypointEngine):
         overwrite: bool = False,
         prediction_suffix: str = "",
     ):
-        from lightning_pose.utils.predictions import export_predictions_and_labeled_video
-
         out_path = Path(out_dir)
         out_path.mkdir(parents=True, exist_ok=True)
-        base = Path(video_file).stem + prediction_suffix
+        vid_stem = Path(video_file).stem
+        base = vid_stem + prediction_suffix
         preds_csv = out_path / f"{base}.csv"
         preds_h5 = out_path / f"{base}.h5"
         labeled_mp4 = out_path.parent / f"{base}_labeled.mp4"
 
-        # 1. Generate predictions without letting LP render a video.
-        # Reuse an existing CSV or H5 unless overwrite=True.
         run_prediction = overwrite or not (preds_csv.is_file() or preds_h5.is_file())
         if run_prediction:
+            model = self._get_model()
+            reader = self._pick_reader()
             with torch.no_grad():
                 with get_autocast(self.device):
-                    export_predictions_and_labeled_video(
+                    result = model.predict_on_video_file(
                         video_file=str(video_file),
-                        cfg=self.cfg,
-                        prediction_csv_file=str(preds_csv),
-                        ckpt_file=self.model_path,
-                        labeled_mp4_file=None,
-                    )
+                        output_dir=str(out_path),
+                        compute_metrics=False,
+                        generate_labeled_video=False,
+                        reader=reader,
+                    )       
+            raw_csv = Path(getattr(result, "csv_file", out_path / f"{vid_stem}.csv"))
+            if raw_csv.is_file() and raw_csv != preds_csv:
+                shutil.move(str(raw_csv), str(preds_csv))
+
             if not preds_csv.is_file():
                 raise FileNotFoundError(
                     f"LP did not create the prediction CSV: {preds_csv}"
                 )
 
-        # 2. Save analysis-ready H5 before any optional video rendering.
+        # 2. Save analysis-ready H5 before any optional video rendering
         if run_prediction or not preds_h5.is_file():
             self.lp_csv_to_dlc_h5(str(preds_csv), out_h5=preds_h5)
         print(f"Tracking H5 ready: {preds_h5}")
 
-        # 3. Render the optional labeled video from the saved predictions.
+        # 3. Render optional labeled video via your shared OpenCV renderer
         video_result = None
         if make_labeled_video:
             video_result = render_labeled_video(

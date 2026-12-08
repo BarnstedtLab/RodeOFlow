@@ -250,7 +250,7 @@ class NMFBuilder:
             if match != -1:
                 print(f"  -> Keypoint {r_idx} successfully matched to NMF Component {match}")
             else:
-                print(f"  -> Warning: Keypoint {r_idx} FAILED to match. Falling back to original mask.")
+                print(f"  -> Warning: Keypoint {r_idx} FAILED to match. Falling back to original (geometric) mask.")
 
         # Ensure we only map keys that actually exist in the keypoints list
         base_labels = ["Nose", "Whiskerpad", "Mouth", "Chin"]
@@ -476,7 +476,6 @@ class NMFBuilder:
                     continue
 
                 region_name = label_map[nmf_idx]
-                print(region_name)
                 if region_name not in cmap_dict:
                     continue
 
@@ -557,5 +556,5 @@ class NMFBuilder:
         pdf_path = out_dir / f"{video_path.stem}_nose_whiskerpad_footprints.pdf"
 
         plt.savefig(png_path, format='png', bbox_inches='tight', pad_inches=0.0, dpi=300)
-        plt.savefig(pdf_path, format='pdf', bbox_inches='tight', pad_inches=0.0, dpi=300)
+        #plt.savefig(pdf_path, format='pdf', bbox_inches='tight', pad_inches=0.0, dpi=300)
         plt.close(fig)

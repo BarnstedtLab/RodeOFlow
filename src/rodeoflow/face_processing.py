@@ -27,6 +27,8 @@ from rodeoflow.optical_flow import BaseOF, FarnebackOF, DISFlowOF, DynamicMasks
 from rodeoflow.utils.preprocess_video import get_video_for_marker, video_info
 from rodeoflow.utils.motion_processing import smooth, freq_analysis2, dlc_pointdistance2, hilbert_peaks
 
+_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+
 @dataclass(frozen=True)
 class FaceConfig:
     conf_thresh: float | None = None
@@ -525,10 +527,10 @@ class FaceAnalyzer():
             if metric == "peak":
                 estimate = band_freq[np.argmax(band_power)]
             else:
-                total_power = np.trapz(band_power, band_freq)
-                if total_power <= 0:
+                total_power = _trapezoid(band_power, band_freq)
+                if not np.isfinite(total_power) or total_power <= 0:
                     continue
-                estimate = np.trapz(band_freq * band_power, band_freq) / total_power
+                estimate = _trapezoid(band_freq * band_power, band_freq) / total_power
             output[start:stop] = estimate
         return pd.Series(output, index=series.index)
 

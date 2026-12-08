@@ -8,20 +8,25 @@ authors = [
 ]
 description = "A Python toolbox to quantify facial and bodily movement in headfixed mice."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.13"
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
 dependencies = [
-  'matplotlib',
-  'pandas',
-  'numpy',
-  'h5py',
-  'tqdm',
-  'scipy',
+  "matplotlib",
+  "pandas",
+  "numpy",
+  "h5py",
+  "tables>=3.9.2",
+  "tqdm",
+  "scipy",
+  "imageio-ffmpeg",
+  "torch",
+  "torchvision",
+  "lightning-pose>=2.5,<3",
+  "deeplabcut>=3.0.2,<4",
 ]
-
 [project.urls]
 "Homepage" = "https://github.com/BarnstedtLab/RodeOFlow"
 "Bug Tracker" = "https://github.com/BarnstedtLab/RodeOFlow/issues"
