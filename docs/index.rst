@@ -8,6 +8,9 @@ It combines pretrained pose estimation models, region-specific dense
 optical flow and kinematic analysis to extract behavioural measurements
 and investigate their coordination over time.
 
+`Read the bioRxiv preprint <https://doi.org/10.64898/2026.12.04.770214>`_
+· :doc:`Citing RodeOFlow <citing>`
+
 .. video:: https://umg.files.academiccloud.de/s/EnGSDdzMJMRAMJS/download
    :width: 100%
    :autoplay:

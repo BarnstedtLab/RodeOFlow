@@ -8,6 +8,8 @@
   </picture>
 </p>
 
+[![bioRxiv preprint](https://img.shields.io/badge/bioRxiv-Preprint-B31B1B)](https://doi.org/10.64898/2026.12.04.770214)
+
 RodeOFlow is a Python toolbox for quantifying facial and body movements in head-fixed mice. It combines pose estimation, dense optical flow, and kinematic analysis to extract synchronized movement features from video.
 
 Comprehensive documentation—including installation instructions and usage examples—is available at:
@@ -208,6 +210,16 @@ Analysis results are saved as HDF5 files with the suffix `_rodeoflow.h5`. Body a
 ## Dependencies
 
 RodeOFlow uses [DeepLabCut](https://github.com/DeepLabCut/DeepLabCut), [Lightning Pose](https://github.com/paninski-lab/lightning-pose), [OpenCV](https://opencv.org/), and other Python packages listed in the environment setup files. Available tracking and optical-flow options depend on your setup.
+
+## Citation
+
+If you use RodeOFlow in your research, please cite the bioRxiv preprint.
+
+*RodeOFlow: integrated behavioural tracking of face and body in head-fixed rodents using optical flow.* bioRxiv (2026). [10.64898/2026.12.04.770214](https://doi.org/10.64898/2026.12.04.770214)
+
+<a href="https://doi.org/10.64898/2026.12.04.770214">
+  <img src="img/qr_biorxiv.png" alt="QR code for the RodeOFlow preprint" width="120">
+</a>
 
 ## Contributors
 

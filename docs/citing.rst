@@ -4,11 +4,19 @@ Citing RodeOFlow
 If you use RodeOFlow in your research, please acknowledge the software
 and cite the accompanying publication when available.
 
-RodeOFlow publication
----------------------
+If you use RodeOFlow in your research, please cite the bioRxiv preprint.
 
-Publication details and a recommended citation will be added here
-once the manuscript is publicly available.
+RodeOFlow preprint
+------------------
+
+*RodeOFlow: integrated behavioural tracking of face and body in
+head-fixed rodents using optical flow.* bioRxiv (2026).
+`10.64898/2026.12.04.770214 <https://doi.org/10.64898/2026.12.04.770214>`_
+
+.. image:: ../img/qr_biorxiv.png
+   :alt: QR code for the RodeOFlow preprint
+   :width: 120px
+   :target: https://doi.org/10.64898/2026.12.04.770214
 
 Software citation
 -----------------
