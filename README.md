@@ -62,7 +62,7 @@ The complete walkthrough supports face recordings, body recordings and synchroni
 
 ## Installation
 
-RodeOFlow supports Linux, macOS, and Windows on Python 3.10–3.12 (Python 3.10 recommended).
+RodeOFlow supports Linux, macOS, and Windows on Python 3.10–3.12 (Python 3.12 recommended).
 Select one of the three installation methods listed below.
 
 ### 1. Conda (Recommended)
