@@ -1,8 +1,10 @@
 name: Publish to TestPyPI
 
 on:
-  workflow_dispatch: # Enables manual "Run workflow" button in GitHub Actions
+  workflow_dispatch:
   push:
+    branches:
+      - pypi-workflow
     tags:
       - "v*"
 
@@ -11,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: testpypi
-      url: https://test.pypi.org/p/rodeoflow # Replace with your pyproject.toml name
+      url: https://test.pypi.org/p/rodeoflow
     permissions:
       id-token: write # Mandatory for OIDC authentication with TestPyPI
       contents: read
