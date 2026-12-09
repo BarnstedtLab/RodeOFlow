@@ -15,15 +15,15 @@ jobs:
       name: testpypi
       url: https://test.pypi.org/p/rodeoflow
     permissions:
-      id-token: write # Mandatory for OIDC authentication with TestPyPI
+      id-token: write 
       contents: read
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
