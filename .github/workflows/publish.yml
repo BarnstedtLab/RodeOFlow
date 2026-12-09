@@ -1,10 +1,8 @@
-name: Publish to TestPyPI
+name: Publish to PyPI
 
 on:
   workflow_dispatch:
   push:
-    branches:
-      - pypi-workflow
     tags:
       - "v*"
 
@@ -12,10 +10,10 @@ jobs:
   build-and-publish:
     runs-on: ubuntu-latest
     environment:
-      name: testpypi
-      url: https://test.pypi.org/p/rodeoflow
+      name: pypi
+      url: https://pypi.org/p/rodeoflow
     permissions:
-      id-token: write 
+      id-token: write
       contents: read
 
     steps:
@@ -33,7 +31,5 @@ jobs:
       - name: Build distribution packages
         run: python -m build
 
-      - name: Publish to TestPyPI
+      - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          repository-url: https://test.pypi.org/legacy/
