@@ -11,6 +11,8 @@
 [![bioRxiv preprint](https://img.shields.io/badge/bioRxiv-Preprint-B31B1B)](https://doi.org/10.64898/2026.12.04.770214)
 [![RodeOFlow documentation](https://img.shields.io/badge/Docs-Read%20the%20Docs-007E8A)](https://rodeoflow.readthedocs.io/en/latest/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1FyT9ofImJML1hFvnrUUjMZhHU_uWslvb)
+![PyPI](https://img.shields.io/pypi/v/rodeoflow)
+![PyPI Downloads](https://static.pepy.tech/badge/rodeoflow/week)
 
 RodeOFlow is a Python toolbox for quantifying facial and body movements in head-fixed mice. It combines pose estimation, dense optical flow, and kinematic analysis to extract synchronized movement features from video.
 
@@ -72,35 +74,40 @@ Creates an isolated Python 3.12 environment named `rodeoflow` with `ffmpeg` incl
 If you do not have `conda` installed yet, download [Miniforge](https://conda-forge.org/download/).
 
 ```bash
-conda create -n rodeoflow -c conda-forge python=3.12 ffmpeg uv -y
+conda create -n rodeoflow -c conda-forge python=3.12 ffmpeg -y
 conda activate rodeoflow
-pip install uv
 ```
 
 > **Windows with NVIDIA GPU only:** Default PyTorch on Windows is CPU-only. Install CUDA-enabled PyTorch first before installing RodeOFlow:
 > ```bash
-> uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+> pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 > ```
 
 Install RodeOFlow:
 
 ```bash
-uv pip install git+https://github.com/BarnstedtLab/RodeOFlow.git@master
+pip install rodeoflow
 ```
 
-### 2. pip / uv (Existing Environment or Google Colab)
+### 2. pip (Existing Environment or Google Colab)
 
 In an active Python 3.10–3.12 environment:
 
+> **Windows with NVIDIA GPU only:** Default PyTorch on Windows is CPU-only. Install CUDA-enabled PyTorch first before installing RodeOFlow:
+> ```bash
+> pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+> ```
+
+Install RodeOFlow:
+
 ```bash
-pip install uv
-uv pip install git+https://github.com/BarnstedtLab/RodeOFlow.git@master
+pip install rodeoflow
 ```
 
 On Google Colab:
 
 ```python
-!uv pip install --system git+https://github.com/BarnstedtLab/RodeOFlow.git@master
+!pip install rodeoflow
 ```
 
 ### 3. git clone (for developers)
@@ -112,7 +119,7 @@ git clone https://github.com/BarnstedtLab/RodeOFlow.git
 cd RodeOFlow
 conda create -n rodeoflow -c conda-forge python=3.12 ffmpeg uv -y
 conda activate rodeoflow
-uv pip install -e .
+pip install -e .
 ```
 
 ### Check the installation
