@@ -38,7 +38,6 @@ Choose an installation method
       .. rubric:: What to expect
 
       - Creates an isolated Python 3.12 environment named ``rodeoflow`` with ``ffmpeg`` included for video processing.
-      - Uses ``uv`` for fast dependency resolution.
 
       .. rubric:: 1. Create and activate the Conda environment
 
@@ -46,7 +45,7 @@ Choose an installation method
 
       .. code-block:: bash
 
-         conda create -n rodeoflow -c conda-forge python=3.12 ffmpeg uv -y
+         conda create -n rodeoflow -c conda-forge python=3.12 ffmpeg -y
          conda activate rodeoflow
 
       .. rubric:: 2. Install PyTorch (Windows with NVIDIA GPU only)
@@ -55,13 +54,13 @@ Choose an installation method
 
       .. code-block:: bat
 
-         uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+         pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 
       .. rubric:: 3. Install RodeOFlow
 
       .. code-block:: bash
 
-         uv pip install git+https://github.com/BarnstedtLab/RodeOFlow.git@master
+         pip install rodeoflow
 
    .. tab-item:: pip
 
@@ -70,18 +69,25 @@ Choose an installation method
       - Installs RodeOFlow directly into an existing Python 3.10–3.12 environment or Google Colab.
       - FFmpeg is installed automatically (via ``imageio-ffmpeg``) for video export.
 
+      .. rubric:: Windows with NVIDIA GPU only
+
+      Default PyTorch on Windows is CPU-only. Install CUDA-enabled PyTorch first before installing RodeOFlow:
+
+      .. code-block:: bat
+
+         pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+
       .. rubric:: Local Python environment
 
       .. code-block:: bash
 
-         pip install uv
-         uv pip install git+https://github.com/BarnstedtLab/RodeOFlow.git@master
+         pip install rodeoflow
 
       .. rubric:: Google Colab
 
       .. code-block:: bash
 
-         !uv pip install --system git+https://github.com/BarnstedtLab/RodeOFlow.git@master
+         !pip install rodeoflow
 
    .. tab-item:: git clone (Developers)
 
@@ -101,9 +107,9 @@ Choose an installation method
 
       .. code-block:: bash
 
-         conda create -n rodeoflow -c conda-forge python=3.12 ffmpeg uv -y
+         conda create -n rodeoflow -c conda-forge python=3.12 ffmpeg -y
          conda activate rodeoflow
-         uv pip install -e .
+         pip install -e .
 
 .. _check-installation:
 
@@ -133,7 +139,7 @@ To run the example notebooks interactively:
 
 .. code-block:: bash
 
-   uv pip install jupyterlab ipykernel ipympl ipywidgets
+   pip install jupyterlab ipykernel ipympl ipywidgets
 
 ----------------------
 Next steps
