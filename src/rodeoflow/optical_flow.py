@@ -25,81 +25,961 @@ from pathlib import Path
 import cv2
 import time
 from scipy import sparse
+import queue
+import threading
+from collections import deque
+import torch
+import torch.nn.functional as F
+
+
+from PytorchFarneback import farneback_flow, poly_expansion_kernels, pick_device
 
 from rodeoflow.nmf import NMFBuilder
 
-class DynamicMasks:
-    def __init__(self, video_path, width, height, preset=cv2.DISOPTICAL_FLOW_PRESET_MEDIUM):
-        self.video_path = video_path
-        self.width = width
-        self.height = height
-        self.masks = []
-        self.px_per_mask = None
-        self.anchors = None
-        
-        # Instantiate a dedicated DIS object (only for NMF mask calibration!)
-        self.dis = cv2.DISOpticalFlow_create(preset)
-        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
-    def set_masks(self, masks: list[np.ndarray]):
-        for i, m in enumerate(masks):
+class BaseOF(ABC):
+    """Common base for all optical-flow backends.
+ 
+    Following functions are shared in this interface (so every backend behaves identically) - no matter which optical flow implementation is chosen:
+      * downsample_factor validation
+      * video opening / metadata (open_video, close, video_info)
+      * grayscale preprocessing (to_gray): gray -> optional resize -> optional CLAHE -> optional blur
+      * mask validation / resizing (_prepare_masks)
+      * anchors
+      * the result (pack_result)
+ 
+    Optical flow result of run() methods in optical flow implementations (all float32 numpy arrays, T = number of flow pairs, M = number of masks):
+        diff:      (T, M)           mean abs frame difference per mask
+        mag:       (T, M)           magnitude of the mean flow vector per mask, in NATIVE-resolution pixels
+        ang:       (T, M)           angle of the mean flow vector per mask, radians (atan2(v, u))
+        flow_grid: (T, 2, gh, gw)   flow on a coarse grid in NATIVE-resolution pixels, or None if save_vectors is False
+    """
+ 
+    def __init__(self, downsample_factor=1, clahe=True, blur=False, save_vectors=False,
+                 downsample_save_factor=8):
+        self.downsample_factor = self._validate_downsample(downsample_factor)
+        self.save_vectors = save_vectors
+        self.downsample_save_factor = downsample_save_factor
+ 
+        # preprocessing (blur and clahe)
+        self.use_blur = blur
+        self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)) if clahe else None
+ 
+        # video state
+        self.cap = None
+        self.video_path = None
+        self.start = 0
+        self.nframes = 0
+        self.fps = 0.0
+        self.height = self.width = 0
+        self.height_ds = self.width_ds = 0
+ 
+        self.anchors = None
+ 
+    # ---------------------------- validation --------------------------------------
+    @staticmethod
+    def _validate_downsample(f):
+        """"
+        Just checks that the downsample factor is a multiple of 2 (or is 1).
+        Arguments
+        =========
+        f : downsample factor
+        Returns
+        =======
+        is_valid (bool) : f is a multiple of 2 (or is 1)
+        """
+        if f < 1 or (f != 1 and f % 2 != 0):
+            print(f"downsample_factor must be 1 or a multiple of 2, got {f}; using 1")
+            return 1
+        return int(f)
+ 
+    # ----------------------------- video -------------------------------------
+    def open_video(self, video_path, start=0, end=None):
+        """
+        Opens video, reads metadata and positions the capture at `start` (no frame is consumed).
+        Arguments
+        =========
+        video_path : str or Path
+        start : int, optional
+        end : int, optional
+        Returns
+        =======
+        None
+        """
+        self.close()
+        self.cap = cv2.VideoCapture(str(video_path))
+        if not self.cap.isOpened():
+            self.cap = None
+            raise RuntimeError(f"Cannot open video {video_path}")
+        self.video_path = Path(video_path)
+        self.start = start
+        if start:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+        total = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.nframes = total if end is None else min(end, total)
+        self.fps = self.cap.get(cv2.CAP_PROP_FPS)
+        self.width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.height_ds = self.height // self.downsample_factor
+        self.width_ds = self.width // self.downsample_factor
+ 
+    def close(self):
+        if getattr(self, "cap", None) is not None:
+            self.cap.release()
+            self.cap = None
+ 
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+ 
+    def video_info(self):
+        """
+        Get metadata about the current video.
+
+        Returns
+        =========
+        (nframes, fps, height, width) : tuple
+        """
+        return self.nframes, self.fps, self.height, self.width
+ 
+    # ----------------------------- preprocessing -------------------------------------
+    def to_gray(self, frame_bgr, size=None):
+        """
+        Takes a BGR frame and returns a uint8 grayscale image, optionally resized to `size=(w, h)` before applying contrast boosting and bluring.
+
+        Arguments
+        =========
+        frame_bgr : np.ndarray
+            BGR frame to be converted to grayscale.
+        size : tuple, optional
+            If provided, the frame will be resized to this size (width, height) before applying CLAHE and blurring.
+            Pass None to skip resizing.
+        Returns
+        =======
+        gray_frame : np.ndarray
+        """
+        g = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        if size is not None and (g.shape[1], g.shape[0]) != tuple(size):
+            g = cv2.resize(g, tuple(size), interpolation=cv2.INTER_AREA)
+        if self._clahe is not None:
+            g = self._clahe.apply(g)
+        if self.use_blur:
+            g = cv2.GaussianBlur(g, (3, 3), 0)
+        return g
+ 
+    def _prepare_masks(self, masks, resize=False):
+        """
+        Takes facial masks, validates their shape, transposes if needed, converts to float32 and optionally resizes them to the downsampled compute resolution.
+
+        Arguments
+        =========
+        masks : list of np.ndarray
+            List of masks to be validated and processed.
+        resize : bool, optional
+            If True, the masks will be resized to the downsampled compute resolution.
+        Returns
+        =======
+        A tuple of:
+        processed_masks : list of np.ndarray
+            List of processed masks, each of shape (h, w) and dtype float32.
+        px_per_mask : np.ndarray
+            Array of pixel counts per mask, shape (M,).
+        """
+        if self.height == 0 or self.width == 0:
+            raise RuntimeError("call open() before set_masks() (video size is needed)")
+        out = []
+        for m in masks:
+            m = np.asarray(m)
             if m.shape != (self.height, self.width):
                 m = m.T
             if m.shape != (self.height, self.width):
                 raise ValueError(f"Mask shape {m.shape} mismatch with video {(self.height, self.width)}")
-            masks[i] = m
-            
-        self.masks = [m.astype(np.float32) for m in masks]
-        self.px_per_mask = np.array([max(m.sum(), 1.0) for m in masks], dtype=np.float32)
+            m = m.astype(np.float32)
+            if resize and self.downsample_factor > 1:
+                m = cv2.resize(m, (self.width_ds, self.height_ds), interpolation=cv2.INTER_AREA)
+            out.append(m)
+        px = np.array([max(float(m.sum()), 1.0) for m in out], dtype=np.float32)
+        return out, px
+ 
+    def set_anchors(self, anchors: pd.DataFrame):
+        """
+        Sets facial anchors for Optical Flow inferred dynamical  NMF masks.
+
+        Arguments
+        =========
+        anchors : pd.DataFrame
+            DataFrame containing facial anchor points with columns: 'nosetip', 'tearduct', 'mouthtip', 'chin', 'forehead'.
+        Returns
+        =======
+        None
+        """
+        nosetip = anchors["nosetip"].values
+        tearduct = anchors["tearduct"].values
+        mouth = anchors["mouthtip"].values
+        chin = anchors["chin"].values
+        forehead = anchors["forehead"].values
+        whiskerpad_center = np.vstack([nosetip, tearduct, mouth]).mean(axis=0)
+        self.anchors = np.array([nosetip, whiskerpad_center, mouth, chin, tearduct, forehead])
+ 
+
+    def pack_result(self, mean_u, mean_v, diff, flow_grid=None, flow_scale=1.0):
+        """
+        Packs the optical flow results into a dictionary format to ensure consistency across different backends.
+
+        Arguments
+        =========
+        mean_u : np.ndarray
+            Mean flow in the x-direction per mask, shape (T, M).
+        mean_v : np.ndarray
+            Mean flow in the y-direction per mask, shape (T, M).
+        diff : np.ndarray
+            Mean absolute frame difference per mask, shape (T, M).
+        flow_grid : np.ndarray or None, optional
+            Coarse flow grid in compute-resolution pixels, shape (T, 2, gh, gw), or None if not saved.
+        flow_scale : float, optional
+            Scale factor to convert compute-resolution pixels to native-resolution pixels. Default is 1.0.
+        Returns
+        =======
+        result : dict
+            Dictionary containing the packed optical flow results with keys:
+            - 'diff': Mean absolute frame difference per mask, shape (T, M).
+            - 'mag': Magnitude of the mean flow vector per mask in native-resolution pixels
+            - 'ang': Angle of the mean flow vector per mask in radians.
+            - 'flow_grid': Coarse flow grid in native-resolution pixels, shape (T, 2, gh, gw), or None if not saved.
+        """
+        mean_u = np.asarray(mean_u, dtype=np.float32)
+        mean_v = np.asarray(mean_v, dtype=np.float32)
+        out = dict(
+            diff=np.asarray(diff, dtype=np.float32),
+            mag=(np.hypot(mean_u, mean_v) * flow_scale).astype(np.float32),
+            ang=np.arctan2(mean_v, mean_u).astype(np.float32),
+            flow_grid=None,
+        )
+        if self.save_vectors and flow_grid is not None:
+            out["flow_grid"] = (np.asarray(flow_grid, dtype=np.float32) * flow_scale).astype(np.float32)
+        return out
+ 
+    # ------------------------------ backend interface ------------------------------------
+    @abstractmethod
+    def set_masks(self, masks: list):
+        """
+        Takes face-region masks and converts them to the backend's native format (call after open()).
+        This might be numpy arrays, torch tensors, or other backend-specific data structures.
+        """
+ 
+    @abstractmethod
+    def open(self, video_path: str, start=0, end=None):
+        """
+        Opens the video (usually: self.open_video(...) + backend-specific setup).
+        Backend specific setup might include allocating GPU memory, initializing optical flow parameters, etc.
+        """
+ 
+    @abstractmethod
+    def run(self) -> dict:
+        """
+        Main execution function for the optical flow backend.
+        Runs optical flow on all frames and returns pack_result(...).
+        """
+
+    @abstractmethod
+    def compute_flow_pairs(self, prev_frames: list[np.ndarray], cur_frames: list[np.ndarray]) -> np.ndarray:
+        """
+        Computes dense optical flow for arbitrary pairs of BGR frames using the backend's exact grayscale
+        preprocessing and whisker suppression, without temporal smoothing or warm-start propagation.
+
+        Arguments
+        =========
+        prev_frames : list of np.ndarray
+            List of N BGR frames at time t - 1, each of shape (height, width, 3).
+        cur_frames : list of np.ndarray
+            List of N BGR frames at time t, each of shape (height, width, 3).
+        Returns
+        =======
+        flows : np.ndarray
+            Dense optical flow array of shape (N, h_compute, w_compute, 2) and dtype float32, scaled to
+            native-resolution pixels per frame.
+        """
+
+# --------------------------------------------------------------------------------------------------------------------------------------------------------------
+# Pytorch Farneback implementation
+# According to 'Two Frame Motion Estimation Based on Polynomial Expansion' (Farneback, 2003)
+# Based on the OpenCV implementation (cv2.cuda_FarnebackOpticalFlow) but with a custom PyTorch implementation for easier usage without openCV with cuda support.
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+class TorchFarnebackOF(BaseOF):
+    def __init__(
+        self,
+        config_args=None,
+        n_iters=4,
+        downsample_factor="auto",
+        target_width=640,
+        batch_size=16,
+        device="auto",
+        fine_iters=2,
+        suppress_whiskers=True,
+        noise_floor_ratio=0.0006,
+        clahe=False,
+        blur=False,
+        save_vectors=False,
+        downsample_save_factor=8,
+    ):
+        self._auto_ds = downsample_factor in ("auto", None)
+        init_ds = 1 if self._auto_ds else downsample_factor
+        super().__init__(
+            downsample_factor=init_ds,
+            clahe=clahe,
+            blur=blur,
+            save_vectors=save_vectors,
+            downsample_save_factor=downsample_save_factor,
+        )
+        self.cfg = config_args or {}
+        self.n_iters = self.cfg.get("numIters", n_iters)
+        self.pyr_scale = self.cfg.get("pyrScale", 0.5)
+        self.batch_size = batch_size
+        self.fine_iters = fine_iters
+        self.device = pick_device(device)
+        self.suppress_whiskers = suppress_whiskers
+        self.target_width = int(target_width)
+        self.noise_floor_ratio = float(noise_floor_ratio)
+
+        # Calibrated dynamically in open() once video resolution is known
+        self.num_levels = self.cfg.get("numLevels", 5)
+        self.win_size = self.cfg.get("winSize", 31)
+        self.poly_n = self.cfg.get("polyN", 7)
+        self.poly_sigma = self.cfg.get("polySigma", 2.2)
+        self.whisker_k = 7
+        self.poly_filters = None
+        self.masks_mat = None
+        self.px_per_mask = None
+
+    def _calibrate_spatial_scales(self):
+        """
+        Initialises several paramaters for the optical flow computation based on the video resolution and target width.
+        Target width is chosen to ensure that the optical flow computation is efficient while maintaining sufficient detail for accurate flow estimation.
+        
+        Following parameters are calibrated:
+        - downsample_factor: The factor by which the video frames will be downsampled for optical flow computation.
+        - height_ds and width_ds: The downsampled dimensions of the video frames.
+        - win_size: The size of the window used for optical flow computation.
+            This is scaled based on the downsampled width to ensure that the window size is appropriate for the resolution of the downsampled frames.
+        - poly_n and poly_sigma: Parameters for the polynomial expansion used in farneback optical flow.
+            These are also scaled based on the downsampled width to ensure that the polynomial expansion is appropriate for the resolution of the downsampled frames.
+        - poly_filters: The polynomial expansion kernels generated based on the poly_n and poly_sigma parameters
+        - num_levels: The number of pyramid levels used in the optical flow computation.
+            This is calculated based on the downsampled width to ensure that the pyramid levels are appropriate for the resolution of the downsampled frames.
+        - whisker_k: The size of the kernel used for whisker suppression in the optical flow computation.
+            This is scaled based on the downsampled width to ensure that the kernel size is appropriate for the resolution of the downsampled frames.
+
+        Info
+        =====
+        The calibration is meant to ensure that the optical flow computation is efficient and accurate across different video resolutions by adapting the parameters based on the downsampled dimensions of the video frames.
+        """
+        if self._auto_ds:
+            self.downsample_factor = max(1, int(round(self.width / float(self.target_width))))
+            self.height_ds = self.height // self.downsample_factor
+            self.width_ds = self.width // self.downsample_factor
+
+        s = self.width_ds / 640.0
+        self.win_size = int(self.cfg.get("winSize", max(15, int(round(31 * s)) | 1))) | 1
+        self.poly_n = int(self.cfg.get("polyN", max(5, int(round(7 * s)) | 1))) | 1
+        self.poly_sigma = float(self.cfg.get("polySigma", max(1.5, 2.2 * s)))
+        self.poly_filters = poly_expansion_kernels(self.poly_n, self.poly_sigma, self.device)
+        self.num_levels = int(self.cfg.get("numLevels", max(3, int(round(np.log2(self.width_ds / 20.0))))))
+        self.whisker_k = max(5, int(round(7 * s)) | 1)
+
+    def open(self, video_path: str, start=0, end=None):
+        """
+        Opens a video file and calibrates the spatial scales for optical flow computation based on the video resolution and target width.
+
+        Arguments
+        =========
+        video_path : str
+            Path to the video file to be opened.
+        start : int, optional
+            The starting frame index for processing. Default is 0.
+        end : int, optional
+            The ending frame index for processing. If None, the entire video will be processed. Default is None.
+        Returns
+        =======
+        None
+        """
+        self.open_video(video_path, start=start, end=end)
+        self._calibrate_spatial_scales()
+
+    def set_masks(self, masks: list[np.ndarray]):
+        """
+        Sets facial masks for optical flow computation and prepares them for processing by converting them to torch tensors
+        and optionally resizing them to the downsampled compute resolution.
+
+        Arguments
+        =========
+        masks : list of np.ndarray
+            List of masks to be validated and processed. Each mask should be a 2D numpy array of shape (height, width) corresponding to the video resolution.
+        Returns
+        =======
+        None
+        """
+        masks_ds, px = self._prepare_masks(masks, resize=True)
+        mat = torch.from_numpy(np.stack([m.reshape(-1) for m in masks_ds], axis=1)).to(
+            self.device, dtype=torch.float32
+        )
+        self.masks_mat = mat.contiguous()
+        self.px_per_mask = torch.from_numpy(px).to(self.device, dtype=torch.float32)
+
+    def _start_prefetch_worker(self, max_frames: int, n_buffers: int = 4):
+        """
+        Starts a background thread to prefetch frames from the video capture and convert them to grayscale.
+
+        Arguments
+        =========
+        max_frames : int
+            The maximum number of frames to prefetch.
+        n_buffers : int, optional
+            The number of buffers to use for prefetching. Default is 4.
+        Returns
+        =======
+        A tuple containing:
+        - free_q : queue.Queue
+            Queue containing free buffers for prefetching.
+        - ready_q : queue.Queue
+            Queue containing ready buffers for processing.
+        - stop_evt : threading.Event
+            Event to signal the worker thread to stop.
+        - worker : threading.Thread
+            The background thread running the prefetching logic.
+
+        Info
+        ====
+        Buffers are allocated as torch tensors with shape (batch_size + 1, height_ds, width_ds) and dtype uint8, and are pinned to the device if using CUDA for efficient data transfer.
+        The worker thread reads frames from the video capture, converts them to grayscale, and fills the buffers, which are then placed in the ready queue for processing.
+        free_q is used to manage available buffers, while ready_q holds buffers that are filled with grayscale frames. The worker thread continues to read frames until the maximum number of frames is reached or the stop event is set.        """
+
+        w_ds, h_ds, bs = self.width_ds, self.height_ds, self.batch_size
+        target_size = (w_ds, h_ds) if self.downsample_factor > 1 else None
+        pin = self.device.type == "cuda"
+        free_q, ready_q = queue.Queue(), queue.Queue()
+        for _ in range(n_buffers):
+            free_q.put(torch.empty((bs + 1, h_ds, w_ds), dtype=torch.uint8, pin_memory=pin))
+        stop_evt = threading.Event()
+
+        def _worker():
+            try:
+                ret, f0 = self.cap.read()
+                if not ret:
+                    return
+                prev_gray = self.to_gray(f0, size=target_size)
+                done = 0
+                while done < max_frames and not stop_evt.is_set():
+                    buf = None
+                    while buf is None and not stop_evt.is_set():
+                        try:
+                            buf = free_q.get(timeout=0.1)
+                        except queue.Empty:
+                            pass
+                    if buf is None:
+                        return
+                    arr = buf.numpy()
+                    arr[0] = prev_gray
+                    n = min(bs, max_frames - done)
+                    actual = 0
+                    for i in range(n):
+                        ret, f = self.cap.read()
+                        if not ret:
+                            break
+                        arr[i + 1] = self.to_gray(f, size=target_size)
+                        actual += 1
+                    if actual == 0:
+                        free_q.put(buf)
+                        break
+                    prev_gray = arr[actual].copy()
+                    ready_q.put((buf, actual))
+                    done += actual
+            finally:
+                ready_q.put(None)
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        return free_q, ready_q, stop_evt, t
+
+
+    @torch.inference_mode()
+    def compute_flow_pairs(self, prev_frames: list[np.ndarray], cur_frames: list[np.ndarray]) -> np.ndarray:
+        """
+        Computes batched Farneback optical flow for arbitrary BGR frame pairs on the configured PyTorch device.
+
+        Arguments
+        =========
+        prev_frames : list of np.ndarray
+            List of N BGR frames at time t - 1, each of shape (height, width, 3).
+        cur_frames : list of np.ndarray
+            List of N BGR frames at time t, each of shape (height, width, 3).
+        Returns
+        =======
+        flows : np.ndarray
+            Dense optical flow array of shape (N, height_ds, width_ds, 2) and dtype float32, scaled to
+            native-resolution pixels per frame.
+        """
+        if len(prev_frames) != len(cur_frames):
+            raise ValueError(f"prev_frames ({len(prev_frames)}) and cur_frames ({len(cur_frames)}) must have the same length")
+        n_pairs = len(prev_frames)
+        if n_pairs == 0:
+            return np.empty((0, self.height_ds, self.width_ds, 2), dtype=np.float32)
+
+        target_size = (self.width_ds, self.height_ds) if self.downsample_factor > 1 else None
+        wk, wp = self.whisker_k, self.whisker_k // 2
+        scale_factor = float(self.downsample_factor)
+        out_chunks = []
+
+        for start_idx in range(0, n_pairs, self.batch_size):
+            end_idx = min(start_idx + self.batch_size, n_pairs)
+            prev_np = np.stack([self.to_gray(f, size=target_size) for f in prev_frames[start_idx:end_idx]], axis=0)
+            cur_np = np.stack([self.to_gray(f, size=target_size) for f in cur_frames[start_idx:end_idx]], axis=0)
+
+            prev_b = torch.from_numpy(prev_np).to(self.device, dtype=torch.float32).unsqueeze(1)
+            cur_b = torch.from_numpy(cur_np).to(self.device, dtype=torch.float32).unsqueeze(1)
+
+            if self.suppress_whiskers:
+                prev_open = F.max_pool2d(-F.max_pool2d(-prev_b, wk, 1, wp), wk, 1, wp)
+                prev_b = -F.max_pool2d(-F.max_pool2d(prev_open, wk, 1, wp), wk, 1, wp)
+                cur_open = F.max_pool2d(-F.max_pool2d(-cur_b, wk, 1, wp), wk, 1, wp)
+                cur_b = -F.max_pool2d(-F.max_pool2d(cur_open, wk, 1, wp), wk, 1, wp)
+
+            flow = farneback_flow(
+                prev_b, cur_b, self.poly_filters, self.win_size,
+                self.num_levels, self.pyr_scale, self.n_iters, self.fine_iters,
+                init_flow=None,
+            )
+
+            if self.noise_floor_ratio > 0:
+                nf = self.noise_floor_ratio * self.width_ds
+                speed = torch.linalg.vector_norm(flow, dim=1, keepdim=True)
+                flow = flow * torch.clamp((speed - nf) / torch.clamp(speed, min=1e-6), min=0.0)
+
+            flow_native = (flow * scale_factor).permute(0, 2, 3, 1).cpu().numpy()
+            out_chunks.append(flow_native)
+
+        return np.concatenate(out_chunks, axis=0)
+
+    @torch.inference_mode()
+    def run(self) -> dict:
+        """
+        Main execution function for the pytorch farenback optical flow backend.
+        Supports cpu, Apple mps and cuda devices.
+        Asynchronous prefetching of frames is used to improve performance, with a background thread reading frames from the video capture and converting them to grayscale.
+        Applies optinal whisker suppression to reduce noise in the optical flow computation.
+        
+        Returns
+        =======
+        result : dict
+            Dictionary containing the packed optical flow results with keys:
+            - 'diff': Mean absolute frame difference per mask, shape (T, M).
+            - 'mag': Magnitude of the mean flow vector per mask in native-resolution pixels
+            - 'ang': Angle of the mean flow vector per mask in radians.
+            - 'flow_grid': Coarse flow grid in native-resolution pixels, shape (T, 2, gh, gw), or None if not saved.
+        
+        Info
+        ====
+        torch.inference_mode() is used to disable gradient computation for improved performance during inference.
+        """
+        dev = self.device
+        max_frames = max(0, self.nframes - (self.start + 1))
+        grid_h = self.height // self.downsample_save_factor
+        grid_w = self.width // self.downsample_save_factor
+        M = self.masks_mat.shape[1]
+        px = self.px_per_mask[None, :]
+        wk, wp = self.whisker_k, self.whisker_k // 2
+
+        res_gpu, grid_chunks = [], []
+        free_q, ready_q, stop_evt, worker = self._start_prefetch_worker(max_frames)
+        pending = deque()
+
+        try:
+            with tqdm(total=max_frames) as pbar:
+                while True:
+                    item = ready_q.get()
+                    if item is None:
+                        break
+                    buf, actual = item
+                    stack = buf[: actual + 1].to(dev, non_blocking=True)
+
+                    if dev.type == "cuda":
+                        evt = torch.cuda.Event()
+                        evt.record()
+                        pending.append((buf, evt))
+                        while len(pending) > 1:
+                            b, e = pending.popleft()
+                            e.synchronize()
+                            free_q.put(b)
+
+                    stack = stack.to(torch.float32).unsqueeze(1)
+                    if dev.type != "cuda":
+                        if dev.type == "mps":
+                            torch.mps.synchronize()
+                        free_q.put(buf)
+
+                    if self.suppress_whiskers:
+                        opened = F.max_pool2d(-F.max_pool2d(-stack, wk, 1, wp), wk, 1, wp)
+                        closed = -F.max_pool2d(-F.max_pool2d(opened, wk, 1, wp), wk, 1, wp)
+                        prev_b, cur_b = closed[:-1], closed[1:]
+                    else:
+                        prev_b, cur_b = stack[:-1], stack[1:]
+
+                    flow = farneback_flow(
+                        prev_b, cur_b, self.poly_filters, self.win_size,
+                        self.num_levels, self.pyr_scale, self.n_iters, self.fine_iters,
+                    )
+
+                    if flow.shape[0] >= 3:
+                        f_pad = F.pad(flow.permute(1, 0, 2, 3), (0, 0, 0, 0, 1, 1), mode="replicate")
+                        flow = (0.25 * f_pad[:, :-2] + 0.5 * f_pad[:, 1:-1] + 0.25 * f_pad[:, 2:]).permute(1, 0, 2, 3)
+
+                    if self.noise_floor_ratio > 0:
+                        nf = self.noise_floor_ratio * self.width_ds
+                        speed = torch.linalg.vector_norm(flow, dim=1, keepdim=True)
+                        flow = flow * torch.clamp((speed - nf) / torch.clamp(speed, min=1e-6), min=0.0)
+
+                    diff = (cur_b - prev_b).abs_()
+                    B = actual
+                    stacked = torch.cat([flow[:, 0], flow[:, 1], diff[:, 0]], dim=0).reshape(3 * B, -1)
+                    res_gpu.append((stacked @ self.masks_mat).view(3, B, M) / px[None])
+
+                    if self.save_vectors:
+                        small = F.interpolate(flow, size=(grid_h, grid_w), mode="area")
+                        if dev.type == "cuda":
+                            host = torch.empty(small.shape, dtype=torch.float32, pin_memory=True)
+                            host.copy_(small, non_blocking=True)
+                            grid_chunks.append(host)
+                        else:
+                            grid_chunks.append(small.cpu())
+
+                    pbar.update(actual)
+
+            if dev.type == "cuda":
+                torch.cuda.synchronize()
+            allres = torch.cat(res_gpu, dim=1).cpu() if res_gpu else torch.zeros((3, 0, M))
+            flow_grid = (
+                torch.cat(grid_chunks, dim=0).numpy()
+                if (self.save_vectors and grid_chunks)
+                else None
+            )
+            return self.pack_result(
+                mean_u=allres[0].numpy(),
+                mean_v=allres[1].numpy(),
+                diff=allres[2].numpy(),
+                flow_grid=flow_grid,
+                flow_scale=float(self.downsample_factor),
+            )
+        finally:
+            stop_evt.set()
+            worker.join(timeout=2.0)
+            self.close()
+
+# --------------------------------------------------------------------------------------------------------------------------------------------------------------
+# Dense Inverse Search (DIS) implementation
+# According to 'Real-Time Dense Inverse Search for Optical Flow Estimation' (Kroeger et al., 2016)
+# Usings OpenCV's DISOpticalFlow implementation for dense optical flow estimation.
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+class DISFlowOF(BaseOF):
+    def __init__(
+        self,
+        preset=cv2.DISOPTICAL_FLOW_PRESET_MEDIUM,
+        downsample_factor=1,
+        suppress_whiskers=True,
+        clahe=True,
+        blur=True,
+        save_vectors=True,
+        downsample_save_factor=8,
+    ):
+        super().__init__(
+            downsample_factor=downsample_factor,
+            clahe=clahe,
+            blur=blur,
+            save_vectors=save_vectors,
+            downsample_save_factor=downsample_save_factor,
+        )
+        self.dis = cv2.DISOpticalFlow_create(preset)
+        self.finest_scale = 1 + int(np.log2(self.downsample_factor))
+        self.dis.setFinestScale(self.finest_scale)
+        self.suppress_whiskers = suppress_whiskers
+        self._whisker_kernel = None
+        self.masks_sparse = None
+        self.px_per_mask = None
+
+    def open(self, video_path: str, start=0, end=None):
+        """
+        Opens a video file and calibrates the spatial scales for optical flow computation based on the video resolution and target width.
+
+        Arguments
+        =========
+        video_path : str
+            Path to the video file to be opened.
+        start : int, optional
+            The starting frame index for processing. Default is 0.
+        end : int, optional
+            The ending frame index for processing. If None, the entire video will be processed. Default is None.
+        Returns
+        =======
+        None
+        """
+        self.open_video(video_path, start=start, end=end)
+        s = self.width / 640.0
+        whisker_k = max(5, int(round(7 * s)) | 1)
+        self._whisker_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (whisker_k, whisker_k))
+
+    def set_masks(self, masks: list[np.ndarray]):
+        """
+        Sets facial masks for optical flow computation and prepares them for processing by converting them to torch tensors
+        and optionally resizing them to the downsampled compute resolution.
+
+        Arguments
+        =========
+        masks : list of np.ndarray
+            List of masks to be validated and processed. Each mask should be a 2D numpy array of shape (height, width) corresponding to the video resolution.
+        Returns
+        =======
+        None
+        """
+        masks_f32, self.px_per_mask = self._prepare_masks(masks, resize=False)
+        self.masks_sparse = sparse.csr_matrix(np.array(masks_f32).reshape(len(masks_f32), -1))
+
+    def _filter_whiskers(self, gray: np.ndarray) -> np.ndarray:
+        """
+        Suppresses thin, high-contrast whiskers and hairs from a grayscale frame via morphological opening and closing
+        while preserving bulk tissue texture and anatomical boundaries.
+
+        Arguments
+        =========
+        gray : np.ndarray
+            2D uint8 grayscale image of shape (height, width).
+        Returns
+        =======
+        filtered : np.ndarray
+            2D uint8 grayscale image with thin bright shafts (opening) and dark whisker shadows (closing) removed,
+            or the unmodified input image if whisker suppression is disabled.
+        """
+        if not self.suppress_whiskers or self._whisker_kernel is None:
+            return gray
+        opened = cv2.morphologyEx(gray, cv2.MORPH_OPEN, self._whisker_kernel)
+        return cv2.morphologyEx(opened, cv2.MORPH_CLOSE, self._whisker_kernel)
+    
+
+    def compute_flow_pairs(self, prev_frames: list[np.ndarray], cur_frames: list[np.ndarray]) -> np.ndarray:
+        """
+        Computes DIS optical flow for arbitrary BGR frame pairs on CPU using the backend's exact
+        preprocessing and whisker suppression.
+
+        Arguments
+        =========
+        prev_frames : list of np.ndarray
+            List of N BGR frames at time t - 1, each of shape (height, width, 3).
+        cur_frames : list of np.ndarray
+            List of N BGR frames at time t, each of shape (height, width, 3).
+        Returns
+        =======
+        flows : np.ndarray
+            Dense optical flow array of shape (N, height, width, 2) and dtype float32, in native-resolution
+            pixels per frame.
+        """
+        if len(prev_frames) != len(cur_frames):
+            raise ValueError(f"prev_frames ({len(prev_frames)}) and cur_frames ({len(cur_frames)}) must have the same length")
+        n_pairs = len(prev_frames)
+        flows = np.empty((n_pairs, self.height, self.width, 2), dtype=np.float32)
+
+        for i, (f1, f2) in enumerate(zip(prev_frames, cur_frames)):
+            prev_in = self._filter_whiskers(self.to_gray(f1, size=None))
+            cur_in = self._filter_whiskers(self.to_gray(f2, size=None))
+            flows[i] = self.dis.calc(prev_in, cur_in, None)
+
+        return flows
+
+    def run(self) -> dict:
+        """
+        Main execution function for the DIS optical flow backend.
+        CPU only, uses OpenCV's DISOpticalFlow implementation for dense optical flow estimation.
+        
+        Returns
+        =======
+        result : dict
+            Dictionary containing the packed optical flow results with keys:
+            - 'diff': Mean absolute frame difference per mask, shape (T, M).
+            - 'mag': Magnitude of the mean flow vector per mask in native-resolution pixels
+            - 'ang': Angle of the mean flow vector per mask in radians.
+            - 'flow_grid': Coarse flow grid in native-resolution pixels, shape (T,2, gh, gw), or None if not saved.
+        """
+        max_frames = max(0, self.nframes - (self.start + 1))
+        M = len(self.px_per_mask)
+        mags_u = np.empty((max_frames, M), dtype=np.float32)
+        mags_v = np.empty((max_frames, M), dtype=np.float32)
+        diffs_out = np.empty((max_frames, M), dtype=np.float32)
+
+        w_ds = self.width // self.downsample_save_factor
+        h_ds = self.height // self.downsample_save_factor
+        flow_grids = (
+            np.empty((max_frames, 2, h_ds, w_ds), dtype=np.float32)
+            if self.save_vectors else None
+        )
+
+        try:
+            ret, frame0 = self.cap.read()
+            if not ret or max_frames == 0:
+                return self.pack_result(np.zeros((0, M)), np.zeros((0, M)), np.zeros((0, M)))
+
+            prev_gray = self.to_gray(frame0, size=None)
+            prev_flow_in = self._filter_whiskers(prev_gray)
+            flow = np.zeros((self.height, self.width, 2), dtype=np.float32)
+            idx = 0
+
+            with tqdm(total=max_frames, unit="frames") as pbar:
+                while idx < max_frames:
+                    ret, frame = self.cap.read()
+                    if not ret:
+                        break
+                    cur_gray = self.to_gray(frame, size=None)
+                    cur_flow_in = self._filter_whiskers(cur_gray)
+                    flow = self.dis.calc(prev_flow_in, cur_flow_in, flow)
+
+                    mean_uv = self.masks_sparse.dot(flow.reshape(-1, 2)) / self.px_per_mask[:, None]
+                    mags_u[idx] = mean_uv[:, 0]
+                    mags_v[idx] = mean_uv[:, 1]
+                    diffs_out[idx] = (
+                        self.masks_sparse.dot(cv2.absdiff(cur_gray, prev_gray).ravel()) / self.px_per_mask
+                    )
+
+                    if self.save_vectors:
+                        small = cv2.resize(flow, (w_ds, h_ds), interpolation=cv2.INTER_AREA)
+                        flow_grids[idx] = small.transpose(2, 0, 1)
+
+                    prev_gray = cur_gray
+                    prev_flow_in = cur_flow_in
+                    idx += 1
+                    pbar.update(1)
+
+            return self.pack_result(
+                mean_u=mags_u[:idx],
+                mean_v=mags_v[:idx],
+                diff=diffs_out[:idx],
+                flow_grid=flow_grids[:idx] if self.save_vectors else None,
+                flow_scale=1.0,
+            )
+        finally:
+            self.close()
+
+
+class DynamicMasks:
+    """
+    Calibrates subject-specific anatomical facial masks via keypoint-seeded Non-negative Matrix Factorization
+    (NMF) over rectified dense optical flow extracted by a `BaseOF` backend.
+    """
+
+    def __init__(self, flow_backend: BaseOF):
+        if flow_backend.height == 0 or flow_backend.width == 0 or flow_backend.video_path is None:
+            raise RuntimeError("Call flow_backend.open(...) before initializing DynamicMasks")
+        self.backend = flow_backend
+        self.video_path = flow_backend.video_path
+        self.width = flow_backend.width
+        self.height = flow_backend.height
+        self.anchors = flow_backend.anchors
+        self.masks = []
+        self.px_per_mask = None
+
+    def set_masks(self, masks: list[np.ndarray]):
+        """
+        Validates initial geometric masks and stores them at native video resolution for NMF fallback/matching.
+
+        Arguments
+        =========
+        masks : list of np.ndarray
+            List of 2D binary/float masks, each of shape (height, width).
+        Returns
+        =======
+        None
+        """
+        self.masks, self.px_per_mask = self.backend._prepare_masks(masks, resize=False)
         print(f"{len(self.masks)} masks set for NMF processing")
 
     def set_anchors(self, anchors: pd.DataFrame):
-        nosetip = anchors['nosetip'].values
-        tearduct = anchors['tearduct'].values
-        mouth = anchors['mouthtip'].values
-        chin = anchors['chin'].values
-        forehead = anchors['forehead'].values
-        cheek = anchors['cheek_center'].values
+        """
+        Sets facial anatomical keypoints consistently on both DynamicMasks and the underlying BaseOF backend.
 
-        whiskerpad_center = np.vstack([nosetip, tearduct, mouth]).mean(axis=0)
-        self.anchors = np.array([nosetip, whiskerpad_center, mouth, cheek, tearduct, forehead])
+        Arguments
+        =========
+        anchors : pd.DataFrame
+            DataFrame containing facial anchor coordinates with columns: 'nosetip', 'tearduct', 'mouthtip', 'chin', 'forehead'.
+        Returns
+        =======
+        None
+        """
+        self.backend.set_anchors(anchors)
+        self.anchors = self.backend.anchors
 
     def compute_geometric_face_mask(self, padding_pixels=35, forehead_boost_fraction=0.15):
-        padding_pixels = int(padding_pixels)
+        """
+        Builds a dilated convex-hull mask around valid facial keypoints to exclude background motion.
 
+        Arguments
+        =========
+        padding_pixels : int or float, optional
+            Morphological dilation diameter in native pixels. Default is 35.
+        forehead_boost_fraction : float, optional
+            Fraction of frame height added superiorly above the highest keypoint. Default is 0.15.
+        Returns
+        =======
+        expanded_mask : np.ndarray
+            Binary uint8 mask of shape (height, width) where 1 indicates the facial region.
+        """
+        if self.anchors is None:
+            return np.ones((self.height, self.width), dtype=np.uint8)
+
+        padding_pixels = max(1, int(padding_pixels))
         valid_points = [
-            [int(x), int(y)] for x, y in self.anchors 
+            [int(x), int(y)] for x, y in self.anchors
             if not (np.isnan(x) or np.isnan(y))
         ]
-        
+
         if len(valid_points) < 3:
             return np.ones((self.height, self.width), dtype=np.uint8)
-            
+
         current_min_y = min(p[1] for p in valid_points)
         max_y = max(p[1] for p in valid_points)
-        
         boost_pixels = int(self.height * forehead_boost_fraction)
         safe_min_y = max(0, current_min_y - boost_pixels)
-        
         center_x = int(np.median([p[0] for p in valid_points]))
-        
-        valid_points.append([center_x, safe_min_y])
-        valid_points.append([self.width - 1, safe_min_y])
-        valid_points.append([self.width - 1, max_y])
 
-        valid_points_arr = np.array(valid_points, dtype=np.int32)
+        valid_points.extend([
+            [center_x, safe_min_y],
+            [self.width - 1, safe_min_y],
+            [self.width - 1, max_y],
+        ])
+
         mask = np.zeros((self.height, self.width), dtype=np.uint8)
-        
-        hull = cv2.convexHull(valid_points_arr)
+        hull = cv2.convexHull(np.array(valid_points, dtype=np.int32))
         cv2.fillPoly(mask, [hull], 1)
-        
+
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (padding_pixels, padding_pixels))
-        expanded_mask = cv2.dilate(mask, kernel, iterations=1)
-        
-        return expanded_mask
+        return cv2.dilate(mask, kernel, iterations=1)
 
     def _build_nmf_calibmatrix(self, calib_frame_idxs, face_mask, w_down, h_down):
-        flow_buffer = []
+        """
+        Extracts whisker-suppressed optical flow for sampled calibration frame pairs via `self.backend`,
+        applies face masking, speed clipping, and full-wave rectification into 4 non-negative channels.
+
+        Arguments
+        =========
+        calib_frame_idxs : list of int
+            Target frame indices sampled across the recording.
+        face_mask : np.ndarray
+            2D binary mask of shape (height, width) restricting calibration flow to the face.
+        w_down : int
+            Target downsampled width for NMF fitting.
+        h_down : int
+            Target downsampled height for NMF fitting.
+        Returns
+        =======
+        flow_buffer : list of np.ndarray
+            List of flattened 4-channel rectified flow vectors [u_pos, u_neg, v_pos, v_neg], each of length
+            4 * h_down * w_down.
+        """
         cap = cv2.VideoCapture(str(self.video_path))
         if not cap.isOpened():
             print("Error: Could not open video file.")
@@ -107,70 +987,85 @@ class DynamicMasks:
 
         if face_mask.ndim > 2:
             face_mask = face_mask.squeeze()
-            
         w_down, h_down = int(w_down), int(h_down)
 
-        for target_idx in tqdm(calib_frame_idxs, desc="Extracting Flow Arrays"):
-            start_frame = max(0, target_idx - 1)
-            success = cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-            if not success:
-                continue
-                
-            ret1, frame1 = cap.read()
-            ret2, frame2 = cap.read()
-            
-            if not ret1 or not ret2 or frame1 is None or frame2 is None:
-                continue
-            
-            # prev_gray = cv2.cvtColor(frame1, cv2.COLOR_BGR2GRAY)
-            # cur_gray = cv2.cvtColor(frame2, cv2.COLOR_BGR2GRAY)
-            
-            # flow_full = self.dis.calc(prev_gray, cur_gray, None)
-            # flow_full[face_mask == 0] = 0.0
+        prev_frames, cur_frames = [], []
+        try:
+            for target_idx in tqdm(calib_frame_idxs, desc="Reading Calibration Frames"):
+                start_frame = max(0, target_idx - 1)
+                if not cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame):
+                    continue
+                ret1, frame1 = cap.read()
+                ret2, frame2 = cap.read()
+                if ret1 and ret2 and frame1 is not None and frame2 is not None:
+                    prev_frames.append(frame1)
+                    cur_frames.append(frame2)
+        finally:
+            cap.release()
 
-            raw_prev = cv2.cvtColor(frame1, cv2.COLOR_BGR2GRAY)
-            raw_cur = cv2.cvtColor(frame2, cv2.COLOR_BGR2GRAY)
-            
-            prev_gray = self.clahe.apply(raw_prev)
-            cur_gray = self.clahe.apply(raw_cur)
-            
-            flow_full = self.dis.calc(prev_gray, cur_gray, None)
-            flow_full[face_mask == 0] = 0.0
-            flow_resized = cv2.resize(flow_full, (w_down, h_down), interpolation=cv2.INTER_AREA)
-            
-            u_2d = flow_resized[..., 0]
-            v_2d = flow_resized[..., 1]
-            flow_u_calib = u_2d.ravel()
-            flow_v_calib = v_2d.ravel()
+        if not prev_frames:
+            return []
 
-            mag = np.sqrt(flow_u_calib**2 + flow_v_calib**2)
-            noise_floor = np.percentile(mag, 15) 
-            
+        flows = self.backend.compute_flow_pairs(prev_frames, cur_frames)
+        del prev_frames, cur_frames
+
+        flow_h, flow_w = flows.shape[1], flows.shape[2]
+        if (flow_h, flow_w) != (self.height, self.width):
+            face_mask_flow = cv2.resize(face_mask.astype(np.float32), (flow_w, flow_h), interpolation=cv2.INTER_NEAREST) > 0.5
+        else:
+            face_mask_flow = face_mask > 0
+
+        flow_buffer = []
+        for i in range(flows.shape[0]):
+            flow_i = flows[i].copy()
+            flow_i[~face_mask_flow] = 0.0
+            if (flow_h, flow_w) != (h_down, w_down):
+                flow_resized = cv2.resize(flow_i, (w_down, h_down), interpolation=cv2.INTER_AREA)
+            else:
+                flow_resized = flow_i
+
+            flow_u_calib = flow_resized[..., 0].ravel()
+            flow_v_calib = flow_resized[..., 1].ravel()
+
+            mag = np.hypot(flow_u_calib, flow_v_calib)
+            noise_floor = np.percentile(mag, 15)
             valid_motion = mag >= noise_floor
             flow_u_calib[~valid_motion] = 0.0
             flow_v_calib[~valid_motion] = 0.0
 
-            MAX_VALID_SPEED = np.percentile(mag, 99)
-            too_fast = mag > MAX_VALID_SPEED
-            valid_fast = too_fast & (mag > 0)
-            
-            flow_u_calib[valid_fast] = (flow_u_calib[valid_fast] / mag[valid_fast]) * MAX_VALID_SPEED
-            flow_v_calib[valid_fast] = (flow_v_calib[valid_fast] / mag[valid_fast]) * MAX_VALID_SPEED
-            
-            u_pos = np.maximum(flow_u_calib, 0.0)
-            u_neg = np.maximum(-flow_u_calib, 0.0)
-            v_pos = np.maximum(flow_v_calib, 0.0)
-            v_neg = np.maximum(-flow_v_calib, 0.0)
-            
-            rectified_flow = np.concatenate((u_pos, u_neg, v_pos, v_neg))
-            rectified_flow = np.nan_to_num(rectified_flow, nan=0.0, posinf=0.0, neginf=0.0)
-            flow_buffer.append(rectified_flow)
+            max_valid_speed = np.percentile(mag, 99)
+            valid_fast = (mag > max_valid_speed) & (mag > 0)
+            flow_u_calib[valid_fast] = (flow_u_calib[valid_fast] / mag[valid_fast]) * max_valid_speed
+            flow_v_calib[valid_fast] = (flow_v_calib[valid_fast] / mag[valid_fast]) * max_valid_speed
 
-        cap.release()
+            rectified_flow = np.concatenate((
+                np.maximum(flow_u_calib, 0.0),
+                np.maximum(-flow_u_calib, 0.0),
+                np.maximum(flow_v_calib, 0.0),
+                np.maximum(-flow_v_calib, 0.0),
+            ))
+            flow_buffer.append(np.nan_to_num(rectified_flow, nan=0.0, posinf=0.0, neginf=0.0))
+
         return flow_buffer
 
     def generate_updated_masks(self, prev_gray):
-        """Runs the NMF pipeline and returns the updated sparse masks and pixel counts."""
+        """
+        Runs the NMF calibration pipeline and returns refined anatomical masks and pixel counts.
+
+        Arguments
+        =========
+        prev_gray : np.ndarray
+            Reference grayscale frame of shape (height, width) used for diagnostic mask overlay plots.
+        Returns
+        =======
+        masks_sp : scipy.sparse.csr_matrix
+            Sparse binary mask matrix of shape (M, height * width).
+        px_counts : np.ndarray
+            Array of active pixel counts per mask, shape (M,).
+        """
+        if self.anchors is None and self.backend.anchors is not None:
+            self.anchors = self.backend.anchors
+
         spatial_scale_factor = 2 if self.width < 1024 and self.height < 1024 else 4
         h_down = int(self.height // spatial_scale_factor)
         w_down = int(self.width // spatial_scale_factor)
@@ -179,539 +1074,14 @@ class DynamicMasks:
             self.width, self.height, self.masks, self.px_per_mask,
             self.anchors, n_components=12, n_channels=4, down_factor=spatial_scale_factor,
         )
-        
+
         subsampled_frame_idx = nmf.get_frame_idxs(self.video_path, n_calib_frames=400)
-        print(f'Gathered {len(subsampled_frame_idx)} frame pairs for NMF calibration')
-        
+        print(f"Gathered {len(subsampled_frame_idx)} frame pairs for NMF calibration")
+
         face_mask = self.compute_geometric_face_mask(padding_pixels=self.width * 0.1)
         calib_flows = self._build_nmf_calibmatrix(subsampled_frame_idx, face_mask, w_down, h_down)
-        
+
         nmf.fit(calib_flows)
         del calib_flows
-        
-        # Return the finalized sparse masks and pixel counts
+
         return nmf.get_dynamic_masks(prev_gray, self.video_path)
-
-
-class BaseOF(ABC):
-    @abstractmethod
-    def set_masks(self, masks: list[np.ndarray]):
-        """takes face region masks and pre-uploads them to GPU to reduce costly host-device memory transactions"""
-        ...
-    
-    @abstractmethod
-    def set_anchors(self, masks: pd.DataFrame):
-        """takes face region masks and pre-uploads them to GPU to reduce costly host-device memory transactions"""
-        ...
-    
-    @abstractmethod
-    def open(self, video_path: str, start=0, end=None):
-        """opens video file und uploads first two frames to GPU (as initial check)"""
-        ...
-    
-    @abstractmethod
-    def run(self):
-        """Runs optical flow on all frames and returns result as dict of numpy arrays on CPU"""
-        ...
-    
-    @abstractmethod
-    def video_info(self):
-        """Returns number of video frames"""
-        ...
-
-class FarnebackOF(BaseOF):
-    def __init__(self, config_args=None, n_iters=5, downsample_factor=1):
-        super().__init__()
-        self.args = config_args or dict(
-            numLevels=5, pyrScale=.5, fastPyramids=True, winSize=25,
-            numIters=n_iters, polyN=5, polySigma=1.2, flags=0
-        )
-        self.of = cv2.cuda_FarnebackOpticalFlow.create(**self.args)
-        self.compute_stream = cv2.cuda.Stream()
-        self.copy_stream = cv2.cuda.Stream()
-
-        if downsample_factor < 1:
-            print(f"downsample_factor must be >= 1, got {downsample_factor}, ignoring downsampling.")
-            self.downsample_factor = 1
-        elif (downsample_factor % 2 != 0) and not (downsample_factor == 1):
-            print(f"downsample_factor must be a multiple of 2, got {downsample_factor}, ignoring downsampling.")
-            self.downsample_factor = 1
-        else:
-            self.downsample_factor = downsample_factor
-
-        self.masks_np = None
-        self.masks_gpu = []
-        self.px_per_mask = None
-        self.shape = None
-        self.video_path = None
-        self.cap = None
-
-        self.nframes = 0
-        self.fps = 0
-        self.height = 0
-        self.width = 0
-        self.height_ds = 0
-        self.width_ds = 0
-
-        self.gpu_bgr = None
-        self.gpu_gray = None
-        self.gpu_gray_f32 = None
-        self.host_buf = None 
-
-        self.anchors = None
-
-        self.save_vectors = False
-        self.downsample_save_factor = 8
-        self.ready_evt = cv2.cuda.Event()
-    
-    # def set_masks(self, masks: list[np.ndarray]):
-    #     self.masks_np = [np.ascontiguousarray(m.astype('f4')) for m in masks]
-    #     self.px_per_mask = np.array([m.sum() for m in masks], dtype='f4')
-    #     self.masks_gpu = []
-        
-    #     for m in self.masks_np:
-    #         m_gpu = cv2.cuda_GpuMat()
-    #         m_gpu.upload(m, stream=self.copy_stream)
-    #         self.masks_gpu.append(m_gpu)
-            
-    #     self.copy_stream.waitForCompletion()
-    #     print(f"{len(self.masks_np)} Masks uploaded to GPU")
-
-    def set_masks(self, masks: list[np.ndarray]):
-        if self.downsample_factor > 1:
-            masks = [cv2.resize(m.astype('f4'), (self.width_ds, self.height_ds), interpolation=cv2.INTER_AREA) for m in masks]
-            
-        self.masks_np = [np.ascontiguousarray(m.astype('f4')) for m in masks]
-        self.px_per_mask = np.array([m.sum() for m in self.masks_np], dtype='f4')
-        
-        self.masks_gpu = []
-        for m in self.masks_np:
-            m_gpu = cv2.cuda_GpuMat()
-            m_gpu.upload(m, stream=self.copy_stream)
-            self.masks_gpu.append(m_gpu)
-            
-        self.copy_stream.waitForCompletion()
-
-    def set_anchors(self, anchors: pd.DataFrame):
-        nosetip = anchors['nosetip'].values
-        tearduct = anchors['tearduct'].values
-        mouth = anchors['mouthtip'].values
-        chin = anchors['chin'].values
-        forehead = anchors['forehead'].values
-
-        whiskerpad_center = np.vstack([nosetip, tearduct, mouth]).mean(axis=0)
-
-        self.anchors = np.array([nosetip, whiskerpad_center, mouth, chin, tearduct, forehead])
-    
-    def video_info(self):
-        return self.nframes, self.fps, self.height, self.width
-
-    def open(self, video_path: str, start=0, end=None):
-        self.close() 
-
-        self.cap = cv2.VideoCapture(video_path)
-        self.video_path = Path(video_path)
-        if not self.cap.isOpened():
-            raise RuntimeError(f'Cannot open video {video_path}')
-        
-        self.start = start
-        if self.start:
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.start)
-            
-        total = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        self.nframes = total if end is None else min(end, total)
-
-        ret, frame0 = self.cap.read()
-        ret, frame1 = self.cap.read() if ret else (False, None)
-        if not ret:
-            self.close()
-            raise RuntimeError("Couldn't read initial frames")
-            
-        self.shape = frame0.shape
-        self.height, self.width = self.shape[:2]
-        self.height_ds = self.height // self.downsample_factor
-        self.width_ds = self.width // self.downsample_factor
-        self.fps = self.cap.get(cv2.CAP_PROP_FPS)
-
-        if self.downsample_factor > 1:
-            frame0 = cv2.resize(frame0, (self.width_ds, self.height_ds))
-            frame1 = cv2.resize(frame1, (self.width_ds, self.height_ds))
-
-        self.host_buf = np.empty((self.height_ds, self.width_ds, 3), dtype=np.uint8)
-        cv2.cuda.registerPageLocked(self.host_buf) 
-
-        self.gpu_bgr = [cv2.cuda_GpuMat(self.height_ds, self.width_ds, cv2.CV_8UC3) for _ in range(2)]
-        self.gpu_gray = [cv2.cuda_GpuMat(self.height_ds, self.width_ds, cv2.CV_8UC1) for _ in range(2)]
-        self.gpu_gray_f32 = [cv2.cuda_GpuMat(self.height_ds, self.width_ds, cv2.CV_32FC1) for _ in range(2)]
-
-        for i, frame in enumerate([frame0, frame1]):
-            self.host_buf[:] = frame
-            self.gpu_bgr[i].upload(self.host_buf, stream=self.copy_stream)
-            cv2.cuda.cvtColor(self.gpu_bgr[i], cv2.COLOR_BGR2GRAY, dst=self.gpu_gray[i], stream=self.copy_stream)
-            self.gpu_gray_f32[i] = self.gpu_gray[i].convertTo(cv2.CV_32F, stream=self.copy_stream)
-
-        self.ready_evt.record(self.copy_stream)
-        self.compute_stream.waitEvent(self.ready_evt)
-
-    def close(self):
-        if hasattr(self, 'host_buf') and self.host_buf is not None:
-            try: cv2.cuda.unregisterPageLocked(self.host_buf)
-            except Exception: pass
-            self.host_buf = None
-            
-        if hasattr(self, 'cap') and self.cap is not None:
-            self.cap.release()
-            self.cap = None
-
-        for attr in ['gpu_bgr', 'gpu_gray', 'gpu_gray_f32']:
-            if hasattr(self, attr) and getattr(self, attr) is not None:
-                for mat in getattr(self, attr):
-                    mat.release()
-                setattr(self, attr, None)
-
-    def __del__(self):
-        self.close()
-
-    def _allocate_run_buffers(self, max_frames, num_masks, grid_h, grid_w):
-        gpu = {
-            # Use computation resolution for the active flow calc
-            'flow': cv2.cuda_GpuMat(self.height_ds, self.width_ds, cv2.CV_32FC2),
-            'flow_x': cv2.cuda_GpuMat(self.height_ds, self.width_ds, cv2.CV_32FC1),
-            'flow_y': cv2.cuda_GpuMat(self.height_ds, self.width_ds, cv2.CV_32FC1),
-            'sum_u64': [cv2.cuda_GpuMat(1, 1, cv2.CV_64F) for _ in range(num_masks)],
-            'sum_v64': [cv2.cuda_GpuMat(1, 1, cv2.CV_64F) for _ in range(num_masks)],
-            'sum_diff64': [cv2.cuda_GpuMat(1, 1, cv2.CV_64F) for _ in range(num_masks)],
-            'sum_u32': [cv2.cuda_GpuMat(1, 1, cv2.CV_32F) for _ in range(num_masks)],
-            'sum_v32': [cv2.cuda_GpuMat(1, 1, cv2.CV_32F) for _ in range(num_masks)],
-            'sum_diff32': [cv2.cuda_GpuMat(1, 1, cv2.CV_32F) for _ in range(num_masks)],
-        }
-        
-        cpu = {
-            'mag': np.empty((max_frames, num_masks), dtype=np.float32),
-            'ang': np.empty((max_frames, num_masks), dtype=np.float32),
-            'diff': np.empty((max_frames, num_masks), dtype=np.float32),
-        }
-        
-        if self.save_vectors:
-            # Use the heavily downsampled grid resolution for the saved vectors
-            gpu['flow_small'] = cv2.cuda_GpuMat(grid_h, grid_w, cv2.CV_32FC2)
-            gpu['flow_x_small'] = cv2.cuda_GpuMat(grid_h, grid_w, cv2.CV_32FC1)
-            gpu['flow_y_small'] = cv2.cuda_GpuMat(grid_h, grid_w, cv2.CV_32FC1)
-            cpu['flow_grid'] = np.ascontiguousarray(np.empty((max_frames, grid_h, grid_w, 2), dtype=np.float32))
-        
-        cv2.cuda.registerPageLocked(cpu['mag'])
-        cv2.cuda.registerPageLocked(cpu['ang'])
-        cv2.cuda.registerPageLocked(cpu['diff'])
-        
-        return gpu, cpu
-
-    def run(self):
-        max_frames = max(0, self.nframes - (self.start + 1))
-        num_masks = len(self.masks_gpu)
-        grid_h = self.height // self.downsample_save_factor
-        grid_w = self.width // self.downsample_save_factor
-
-        gpu, cpu = self._allocate_run_buffers(max_frames, num_masks, grid_h, grid_w)
-        compute_done_evt = cv2.cuda.Event()
-
-        frame_idx = self.start + 1
-        out_idx = 0
-        cur, prev = 1, 0
-
-        try:
-            with tqdm(total=max_frames) as pbar:
-                while True:
-                    self.of.calc(self.gpu_gray[prev], self.gpu_gray[cur], gpu['flow'], stream=self.compute_stream)
-                    cv2.cuda.split(gpu['flow'], [gpu['flow_x'], gpu['flow_y']], stream=self.compute_stream)
-                    
-                    # Only execute the heavy downsampling and merging if saving vectors
-                    if self.save_vectors:
-                        cv2.cuda.resize(gpu['flow_x'], (grid_w, grid_h), dst=gpu['flow_x_small'], interpolation=cv2.INTER_AREA, stream=self.compute_stream)
-                        cv2.cuda.resize(gpu['flow_y'], (grid_w, grid_h), dst=gpu['flow_y_small'], interpolation=cv2.INTER_AREA, stream=self.compute_stream)
-                        cv2.cuda.merge([gpu['flow_x_small'], gpu['flow_y_small']], gpu['flow_small'], stream=self.compute_stream)
-                    
-                    diff = cv2.cuda.absdiff(self.gpu_gray_f32[cur], self.gpu_gray_f32[prev], stream=self.compute_stream)
-                    compute_done_evt.record(self.compute_stream)
-
-                    ret, next_frame = self.cap.read()
-                    if not ret:
-                        break
-
-                    if self.downsample_factor > 1:
-                        next_frame = cv2.resize(next_frame, (self.width_ds, self.height_ds))
-                        
-                    self.host_buf[:] = next_frame 
-                    self.gpu_bgr[prev].upload(self.host_buf, stream=self.copy_stream) 
-                    cv2.cuda.cvtColor(self.gpu_bgr[prev], cv2.COLOR_BGR2GRAY, dst=self.gpu_gray[prev], stream=self.copy_stream)
-                    self.gpu_gray_f32[prev] = self.gpu_gray[prev].convertTo(cv2.CV_32F, stream=self.copy_stream)
-
-                    self.copy_stream.waitEvent(compute_done_evt)
-                    
-                    # Only download the vector grid if requested
-                    if self.save_vectors:
-                        gpu['flow_small'].download(stream=self.copy_stream, dst=cpu['flow_grid'][out_idx])
-                    
-                    for i, (mask_gpu, px_count) in enumerate(zip(self.masks_gpu, self.px_per_mask)):
-                        flow_x_masked = cv2.cuda.multiply(gpu['flow_x'], mask_gpu, stream=self.compute_stream)
-                        flow_y_masked = cv2.cuda.multiply(gpu['flow_y'], mask_gpu, stream=self.compute_stream)
-                        diff_masked = cv2.cuda.multiply(diff, mask_gpu, stream=self.compute_stream)
-
-                        cv2.cuda.calcSum(flow_x_masked, gpu['sum_u64'][i], mask=None, stream=self.compute_stream)
-                        cv2.cuda.calcSum(flow_y_masked, gpu['sum_v64'][i], mask=None, stream=self.compute_stream)
-                        cv2.cuda.calcAbsSum(diff_masked, gpu['sum_diff64'][i], mask=None, stream=self.compute_stream)
-
-                        gpu['sum_u32'][i] = gpu['sum_u64'][i].convertTo(cv2.CV_32F, stream=self.compute_stream)
-                        gpu['sum_v32'][i] = gpu['sum_v64'][i].convertTo(cv2.CV_32F, stream=self.compute_stream)
-                        gpu['sum_diff32'][i] = gpu['sum_diff64'][i].convertTo(cv2.CV_32F, stream=self.compute_stream)
-
-                        u = gpu['sum_u32'][i].download(stream=self.copy_stream)
-                        v = gpu['sum_v32'][i].download(stream=self.copy_stream)
-                        cpu['diff'][out_idx:out_idx+1, i] = gpu['sum_diff32'][i].download(stream=self.copy_stream)
-
-                        mean_u = u / px_count
-                        mean_v = v / px_count
-                        cpu['mag'][out_idx, i] = np.sqrt(mean_u**2 + mean_v**2) * self.downsample_factor
-                        cpu['ang'][out_idx, i] = np.arctan2(mean_v, mean_u)
-
-                    pbar.update(1)
-                    frame_idx += 1
-                    out_idx += 1
-                    if frame_idx >= self.nframes:
-                        break
-
-                    self.ready_evt.record(self.copy_stream)
-                    self.compute_stream.waitEvent(self.ready_evt)
-
-                    prev, cur = cur, prev 
-
-            px = np.maximum(np.asarray(self.px_per_mask, dtype=np.float32), 1.0)
-            return dict(
-                diff = (cpu['diff'][:out_idx, :] / px[None, :]).astype(np.float32),
-                mag  = cpu['mag'][:out_idx, :].astype(np.float32),
-                ang  = cpu['ang'][:out_idx, :].astype(np.float32),
-                # Respect the save_vectors flag in the final return dict!
-                flow_grid = cpu['flow_grid'][:out_idx].transpose(0, 3, 1, 2) if self.save_vectors else None
-            )
-
-        finally:
-            self.copy_stream.waitForCompletion()
-            self.compute_stream.waitForCompletion()
-            
-            for arr in ['mag', 'ang', 'diff']:
-                try: cv2.cuda.unregisterPageLocked(cpu[arr])
-                except: pass
-            
-            if 'gpu' in locals():
-                for k, v in gpu.items():
-                    if isinstance(v, list):
-                        for mat in v: mat.release()
-                    else:
-                        v.release()
-                        
-            self.close()
-
-
-
-class DISFlowOF(BaseOF):
-    def __init__(self, preset=cv2.DISOPTICAL_FLOW_PRESET_MEDIUM, downsample_factor=1):
-        """
-        DIS Optical Flow configured for macroscopic orofacial kinematics.
-        """
-        if downsample_factor < 1:
-            print(f"downsample_factor must be >= 1, got {downsample_factor}, defaulting to 1.")
-            self.downsample_factor = 1
-        elif (downsample_factor % 2 != 0) and (downsample_factor != 1):
-            print(f"downsample_factor must be a multiple of 2, got {downsample_factor}, defaulting to 1.")
-            self.downsample_factor = 1
-        else:
-            self.downsample_factor = int(downsample_factor)
-        
-        self.dis = cv2.DISOpticalFlow_create(preset)
-        
-        # Map downsample_factor to finest scale natively:
-        # Factor 1 -> Scale 1 (User default)
-        # Factor 2 -> Scale 2
-        # Factor 4 -> Scale 3
-        self.finest_scale = 1 + int(np.log2(self.downsample_factor))
-        self.dis.setFinestScale(self.finest_scale)
-
-        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-
-        self.masks = []
-        self.masks_sparse = None
-        self.px_per_mask = None
-        self.cap = None
-        self.start = 0
-        self.nframes = 0
-        self.fps = 0
-        self.height = 0
-        self.width = 0
-        self.save_vectors = True
-        self.downsample_save_factor = 8
-        self.video_path = None
-        
-        self.prev_gray = None
-        self.cur_gray = None
-        self.flow = None
-        self.anchors = None
-
-    def set_masks(self, masks: list[np.ndarray]):
-        # No physical resizing needed - DIS flow output matches native image size
-        for i, m in enumerate(masks):
-            if m.shape != (self.height, self.width):
-                m = m.T
-            if m.shape != (self.height, self.width):
-                raise ValueError(f"Mask shape {m.shape} mismatch with video {(self.height, self.width)}")
-            masks[i] = m
-            
-        self.masks = [m.astype(np.float32) for m in masks]
-        self.px_per_mask = np.array([max(m.sum(), 1.0) for m in self.masks], dtype=np.float32)
-
-        masks_matrix = np.array(self.masks).reshape(len(self.masks), -1)
-        self.masks_sparse = sparse.csr_matrix(masks_matrix)
-        print(f"{len(self.masks)} masks set for DIS processing (Finest Scale: {self.finest_scale})")
-    
-    def set_anchors(self, anchors: pd.DataFrame):
-        nosetip = anchors['nosetip'].values
-        tearduct = anchors['tearduct'].values
-        mouth = anchors['mouthtip'].values
-        chin = anchors['chin'].values
-        forehead = anchors['forehead'].values
-
-        whiskerpad_center = np.vstack([nosetip, tearduct, mouth]).mean(axis=0)
-        self.anchors = np.array([nosetip, whiskerpad_center, mouth, chin, tearduct, forehead])
-
-    def video_info(self):
-        return self.nframes, self.fps, self.height, self.width
-
-    def open(self, video_path: str, start=0, end=None):
-        self.close()
-        self.cap = cv2.VideoCapture(video_path)
-        self.video_path = Path(video_path)
-        if not self.cap.isOpened():
-            raise RuntimeError(f'cannot open video {video_path}')
-        
-        self.start = start
-        if self.start:
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.start)
-            
-        total = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        self.nframes = total if end is None else min(end, total)
-        self.fps = self.cap.get(cv2.CAP_PROP_FPS)
-
-        ret, frame0 = self.cap.read()
-        if not ret: raise RuntimeError("couldn't read frame 0")
-        
-        self.height, self.width = frame0.shape[:2]
-        self.mag  = np.empty((self.height, self.width), np.float32)
-        self.ang  = np.empty((self.height, self.width), np.float32)
-
-        gray0 = cv2.cvtColor(frame0, cv2.COLOR_BGR2GRAY)
-        self.prev_gray = self.clahe.apply(gray0)
-
-        # self.prev_gray = cv2.cvtColor(frame0, cv2.COLOR_BGR2GRAY)
-        
-        if self.start == 0:
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
-    def close(self):
-        if hasattr(self, 'cap') and self.cap is not None:
-            self.cap.release()
-            self.cap = None
-
-    def __del__(self):
-        self.close()
-
-    def run(self):
-        try:
-            max_frames = max(0, self.nframes - self.start)
-            pbar = tqdm(total=max_frames, unit="frames")
-            mags_out = np.empty((max_frames, len(self.masks)), dtype=np.float32)
-            angs_out = np.empty((max_frames, len(self.masks)), dtype=np.float32)
-            diffs_out = np.empty((max_frames, len(self.masks)), dtype=np.float32)
-
-            px_counts = self.px_per_mask
-            masks_sp = self.masks_sparse
-            
-            # Re-read first frame for the loop
-            if self.start == 0:
-                self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.start)
-            
-            ret, frame = self.cap.read()
-            if not ret:
-                return {}
-
-            raw_prev_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            self.prev_gray = self.clahe.apply(raw_prev_gray)
-            calc_h, calc_w = self.prev_gray.shape
-            
-            # self.prev_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            # calc_h, calc_w = self.prev_gray.shape 
-            
-            w_downsampled = int(self.width // self.downsample_save_factor)
-            h_downsampled = int(self.height // self.downsample_save_factor)
-            
-            if self.save_vectors:
-                flow_grids = np.empty((max_frames, h_downsampled, w_downsampled, 2), dtype=np.float32)
-            else:
-                flow_grids = None
-                
-            self.flow = np.zeros((calc_h, calc_w, 2), dtype=np.float32)
-            
-            frame_idx = 0
-            starttime = time.time()
-            
-            while True:
-                ret, frame = self.cap.read()
-                if not ret or frame_idx >= max_frames - 1:
-                    break
-                
-                raw_cur_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                
-                if raw_cur_gray.shape != (calc_h, calc_w):
-                    raw_cur_gray = cv2.resize(raw_cur_gray, (calc_w, calc_h))
-
-                self.cur_gray = self.clahe.apply(raw_cur_gray)
-                self.cur_gray = cv2.GaussianBlur(self.cur_gray, (3, 3), 0)
-                # Flow is natively computed and upsampled back to calc_h x calc_w
-                self.flow = self.dis.calc(self.prev_gray, self.cur_gray, self.flow)
-                
-                flow_flat = self.flow.reshape(-1, 2)
-                mean_uv = masks_sp.dot(flow_flat) / px_counts[:, None]
-                mean_x = mean_uv[:, 0]
-                mean_y = mean_uv[:, 1]
-
-                # No manual downsample multiplier needed; vectors are native pixel lengths
-                mags_out[frame_idx] = np.sqrt(mean_x**2 + mean_y**2)
-                angs_out[frame_idx] = np.arctan2(mean_y, mean_x)
-
-                diff = cv2.absdiff(self.cur_gray, self.prev_gray).ravel()
-                diffs_out[frame_idx] = masks_sp.dot(diff) / px_counts
-
-                if self.save_vectors:
-                    flow_grids[frame_idx] = cv2.resize(
-                        self.flow, 
-                        (w_downsampled, h_downsampled), 
-                        interpolation=cv2.INTER_LINEAR
-                    )
-                
-                self.prev_gray = self.cur_gray
-                pbar.update(1)
-                frame_idx += 1
-                
-            endtime = time.time()
-            print(f'optical flow took {endtime - starttime:.2f} secs. - {(frame_idx + 1) / (endtime - starttime):.2f} FPS')
-            self.cap.release()
-
-        finally:
-            self.close()
-            if 'pbar' in locals():
-                pbar.close()
-
-        return dict(
-            diff=diffs_out[:frame_idx],
-            mag=mags_out[:frame_idx],
-            ang=angs_out[:frame_idx],
-            div=diffs_out[:frame_idx],
-            flow_grid=flow_grids[:frame_idx].transpose(0, 3, 1, 2) if self.save_vectors else None
-        )
