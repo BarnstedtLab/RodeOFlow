@@ -386,7 +386,7 @@ class FaceAnalyzer():
             gpu_flow = TorchFarnebackOF(
                 downsample_factor=self.downsampling_factor,
                 save_vectors=self.save_vectorfield,
-                motion_model="affine"
+                motion_model="translation"
 
             )
         elif self.opticalflow_enigne == 'DIS':
