@@ -347,10 +347,10 @@ class TorchFarnebackOF(BaseOF):
 
         # Calibrated dynamically in open() once video resolution is known
         self.num_levels = self.cfg.get("numLevels", 5)
-        self.win_size = self.cfg.get("winSize", 31)
-        self.poly_n = self.cfg.get("polyN", 7)
-        self.poly_sigma = self.cfg.get("polySigma", 2.2)
-        self.whisker_k = 7
+        self.win_size = self.cfg.get("winSize", 25)
+        self.poly_n = self.cfg.get("polyN", 5)
+        self.poly_sigma = self.cfg.get("polySigma", 1.1)
+        self.whisker_k = 5
         self.poly_filters = None
         self.masks_mat = None
         self.px_per_mask = None
@@ -384,10 +384,11 @@ class TorchFarnebackOF(BaseOF):
 
         s = self.width_ds / 640.0
         self.win_size = int(self.cfg.get("winSize", max(15, int(round(31 * s)) | 1))) | 1
-        self.poly_n = int(self.cfg.get("polyN", max(5, int(round(7 * s)) | 1))) | 1
-        self.poly_sigma = float(self.cfg.get("polySigma", max(1.5, 2.2 * s)))
         self.poly_filters = poly_expansion_kernels(self.poly_n, self.poly_sigma, self.device)
         self.num_levels = int(self.cfg.get("numLevels", max(3, int(round(np.log2(self.width_ds / 20.0))))))
+
+        self.poly_n = int(self.cfg.get("polyN", 5)) | 1
+        self.poly_sigma = float(self.cfg.get("polySigma", 1.1))
         self.whisker_k = max(5, int(round(7 * s)) | 1)
 
     def open(self, video_path: str, start=0, end=None):
