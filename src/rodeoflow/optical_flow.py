@@ -323,6 +323,7 @@ class TorchFarnebackOF(BaseOF):
         blur=False,
         save_vectors=False,
         downsample_save_factor=8,
+        motion_model="translation",
     ):
         self._auto_ds = downsample_factor in ("auto", None)
         init_ds = 1 if self._auto_ds else downsample_factor
@@ -333,6 +334,7 @@ class TorchFarnebackOF(BaseOF):
             save_vectors=save_vectors,
             downsample_save_factor=downsample_save_factor,
         )
+        self.motion_model = motion_model
         self.cfg = config_args or {}
         self.n_iters = self.cfg.get("numIters", n_iters)
         self.pyr_scale = self.cfg.get("pyrScale", 0.5)
@@ -345,10 +347,10 @@ class TorchFarnebackOF(BaseOF):
 
         # Calibrated dynamically in open() once video resolution is known
         self.num_levels = self.cfg.get("numLevels", 5)
-        self.win_size = self.cfg.get("winSize", 31)
-        self.poly_n = self.cfg.get("polyN", 7)
-        self.poly_sigma = self.cfg.get("polySigma", 2.2)
-        self.whisker_k = 7
+        self.win_size = self.cfg.get("winSize", 25)
+        self.poly_n = self.cfg.get("polyN", 5)
+        self.poly_sigma = self.cfg.get("polySigma", 1.1)
+        self.whisker_k = 5
         self.poly_filters = None
         self.masks_mat = None
         self.px_per_mask = None
@@ -382,10 +384,11 @@ class TorchFarnebackOF(BaseOF):
 
         s = self.width_ds / 640.0
         self.win_size = int(self.cfg.get("winSize", max(15, int(round(31 * s)) | 1))) | 1
-        self.poly_n = int(self.cfg.get("polyN", max(5, int(round(7 * s)) | 1))) | 1
-        self.poly_sigma = float(self.cfg.get("polySigma", max(1.5, 2.2 * s)))
         self.poly_filters = poly_expansion_kernels(self.poly_n, self.poly_sigma, self.device)
         self.num_levels = int(self.cfg.get("numLevels", max(3, int(round(np.log2(self.width_ds / 20.0))))))
+
+        self.poly_n = int(self.cfg.get("polyN", 5)) | 1
+        self.poly_sigma = float(self.cfg.get("polySigma", 1.1))
         self.whisker_k = max(5, int(round(7 * s)) | 1)
 
     def open(self, video_path: str, start=0, end=None):
@@ -593,9 +596,11 @@ class TorchFarnebackOF(BaseOF):
         res_gpu, grid_chunks = [], []
         free_q, ready_q, stop_evt, worker = self._start_prefetch_worker(max_frames)
         pending = deque()
-
+        want_grad = self.save_vectors and self.motion_model == "affine"
+        grad_chunks = []
         try:
             with tqdm(total=max_frames) as pbar:
+
                 while True:
                     item = ready_q.get()
                     if item is None:
@@ -625,14 +630,26 @@ class TorchFarnebackOF(BaseOF):
                     else:
                         prev_b, cur_b = stack[:-1], stack[1:]
 
-                    flow = farneback_flow(
+                    # flow = farneback_flow(
+                    #     prev_b, cur_b, self.poly_filters, self.win_size,
+                    #     self.num_levels, self.pyr_scale, self.n_iters, self.fine_iters,
+                    # )
+                    result = farneback_flow(
                         prev_b, cur_b, self.poly_filters, self.win_size,
                         self.num_levels, self.pyr_scale, self.n_iters, self.fine_iters,
+                        motion_model=self.motion_model, return_grad=want_grad,
                     )
+                    flow, grad = result if want_grad else (result, None)
+
+
+                    def smooth(x):  # [1, 2, 1] filter over time
+                        p = torch.cat([x[:1], x, x[-1:]])
+                        return 0.25 * p[:-2] + 0.5 * p[1:-1] + 0.25 * p[2:]
 
                     if flow.shape[0] >= 3:
-                        f_pad = F.pad(flow.permute(1, 0, 2, 3), (0, 0, 0, 0, 1, 1), mode="replicate")
-                        flow = (0.25 * f_pad[:, :-2] + 0.5 * f_pad[:, 1:-1] + 0.25 * f_pad[:, 2:]).permute(1, 0, 2, 3)
+                        flow = smooth(flow)
+                        if want_grad:
+                            grad = smooth(grad)
 
                     if self.noise_floor_ratio > 0:
                         nf = self.noise_floor_ratio * self.width_ds
@@ -645,7 +662,11 @@ class TorchFarnebackOF(BaseOF):
                     res_gpu.append((stacked @ self.masks_mat).view(3, B, M) / px[None])
 
                     if self.save_vectors:
-                        small = F.interpolate(flow, size=(grid_h, grid_w), mode="area")
+                        if want_grad:
+                            src = grad.cpu() if dev.type == "mps" else grad
+                            grad_chunks.append(F.interpolate(src, size=(grid_h, grid_w), mode="area").cpu())
+                        src = flow.cpu() if dev.type == "mps" else flow  # MPS can't area-resize non-divisible sizes
+                        small = F.interpolate(src, size=(grid_h, grid_w), mode="area")
                         if dev.type == "cuda":
                             host = torch.empty(small.shape, dtype=torch.float32, pin_memory=True)
                             host.copy_(small, non_blocking=True)
@@ -663,13 +684,15 @@ class TorchFarnebackOF(BaseOF):
                 if (self.save_vectors and grid_chunks)
                 else None
             )
-            return self.pack_result(
+            out = self.pack_result(
                 mean_u=allres[0].numpy(),
                 mean_v=allres[1].numpy(),
                 diff=allres[2].numpy(),
                 flow_grid=flow_grid,
                 flow_scale=float(self.downsample_factor),
             )
+            out["grad_grid"] = torch.cat(grad_chunks).numpy() if grad_chunks else None
+            return out
         finally:
             stop_evt.set()
             worker.join(timeout=2.0)

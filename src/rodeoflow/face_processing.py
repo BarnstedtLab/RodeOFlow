@@ -386,6 +386,8 @@ class FaceAnalyzer():
             gpu_flow = TorchFarnebackOF(
                 downsample_factor=self.downsampling_factor,
                 save_vectors=self.save_vectorfield,
+                motion_model="translation"
+
             )
         elif self.opticalflow_enigne == 'DIS':
             gpu_flow = DISFlowOF(
@@ -441,6 +443,8 @@ class FaceAnalyzer():
 
         df_statistics = pd.DataFrame(motion, columns=cols)
         flow_grid = out["flow_grid"] if self.save_vectorfield else None
+        self._grad_grid = out.get("grad_grid")
+
 
         num_frames = len(df_statistics)
         of_throughput_fps = num_frames / of_runtime if of_runtime > 0 else 0.0
@@ -664,4 +668,7 @@ class FaceAnalyzer():
         face = self._process_raw_data(self.cfg.smoothing_windows_sec, self.cfg.na_limit, fps, interpolation_limits, face_raw)
         self._to_h5(out_file, updated_face_masks, face_anchor, face)
         if flow_grid is not None:
-            np.savez_compressed(out_grid, flow=flow_grid)
+            arrays = {"flow": flow_grid}
+            if self._grad_grid is not None:
+                arrays["grad"] = self._grad_grid
+            np.savez_compressed(out_grid, **arrays)
