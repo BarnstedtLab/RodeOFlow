@@ -667,9 +667,8 @@ class FaceAnalyzer():
         cap.release()
         face = self._process_raw_data(self.cfg.smoothing_windows_sec, self.cfg.na_limit, fps, interpolation_limits, face_raw)
         self._to_h5(out_file, updated_face_masks, face_anchor, face)
-        # if flow_grid is not None:
-        #     np.savez_compressed(out_grid, flow=flow_grid)
-        arrays = {"flow": flow_grid}
-        if self._grad_grid is not None:
-            arrays["grad"] = self._grad_grid
-        np.savez_compressed(out_grid, **arrays)
+        if flow_grid is not None:
+            arrays = {"flow": flow_grid}
+            if self._grad_grid is not None:
+                arrays["grad"] = self._grad_grid
+            np.savez_compressed(out_grid, **arrays)
