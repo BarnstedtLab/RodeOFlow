@@ -314,9 +314,9 @@ class TorchFarnebackOF(BaseOF):
         n_iters=4,
         downsample_factor="auto",
         target_width=640,
-        batch_size=16,
+        batch_size=32,
         device="auto",
-        fine_iters=2,
+        fine_iters=1,
         suppress_whiskers=True,
         noise_floor_ratio=0.0006,
         clahe=False,
@@ -384,12 +384,12 @@ class TorchFarnebackOF(BaseOF):
 
         s = self.width_ds / 640.0
         self.win_size = int(self.cfg.get("winSize", max(15, int(round(31 * s)) | 1))) | 1
-        self.poly_filters = poly_expansion_kernels(self.poly_n, self.poly_sigma, self.device)
         self.num_levels = int(self.cfg.get("numLevels", max(3, int(round(np.log2(self.width_ds / 20.0))))))
 
         self.poly_n = int(self.cfg.get("polyN", 5)) | 1
         self.poly_sigma = float(self.cfg.get("polySigma", 1.1))
         self.whisker_k = max(5, int(round(7 * s)) | 1)
+        self.poly_filters = poly_expansion_kernels(self.poly_n, self.poly_sigma, self.device)
 
     def open(self, video_path: str, start=0, end=None):
         """
@@ -552,6 +552,7 @@ class TorchFarnebackOF(BaseOF):
                 prev_b, cur_b, self.poly_filters, self.win_size,
                 self.num_levels, self.pyr_scale, self.n_iters, self.fine_iters,
                 init_flow=None,
+                motion_model=self.motion_model,
             )
 
             if self.noise_floor_ratio > 0:
@@ -563,6 +564,10 @@ class TorchFarnebackOF(BaseOF):
             out_chunks.append(flow_native)
 
         return np.concatenate(out_chunks, axis=0)
+
+    def smooth(self, x):  # [1, 2, 1] filter over time
+        p = torch.cat([x[:1], x, x[-1:]])
+        return 0.25 * p[:-2] + 0.5 * p[1:-1] + 0.25 * p[2:]
 
     @torch.inference_mode()
     def run(self) -> dict:
@@ -629,11 +634,6 @@ class TorchFarnebackOF(BaseOF):
                         prev_b, cur_b = closed[:-1], closed[1:]
                     else:
                         prev_b, cur_b = stack[:-1], stack[1:]
-
-                    # flow = farneback_flow(
-                    #     prev_b, cur_b, self.poly_filters, self.win_size,
-                    #     self.num_levels, self.pyr_scale, self.n_iters, self.fine_iters,
-                    # )
                     result = farneback_flow(
                         prev_b, cur_b, self.poly_filters, self.win_size,
                         self.num_levels, self.pyr_scale, self.n_iters, self.fine_iters,
@@ -641,15 +641,10 @@ class TorchFarnebackOF(BaseOF):
                     )
                     flow, grad = result if want_grad else (result, None)
 
-
-                    def smooth(x):  # [1, 2, 1] filter over time
-                        p = torch.cat([x[:1], x, x[-1:]])
-                        return 0.25 * p[:-2] + 0.5 * p[1:-1] + 0.25 * p[2:]
-
                     if flow.shape[0] >= 3:
-                        flow = smooth(flow)
+                        flow = self.smooth(flow)
                         if want_grad:
-                            grad = smooth(grad)
+                            grad = self.smooth(grad)
 
                     if self.noise_floor_ratio > 0:
                         nf = self.noise_floor_ratio * self.width_ds
