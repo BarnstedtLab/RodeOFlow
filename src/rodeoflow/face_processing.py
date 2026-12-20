@@ -23,7 +23,7 @@ from scipy.ndimage import median_filter
 
 
 from rodeoflow.utils import confidence_na, load_markers
-from rodeoflow.optical_flow import BaseOF, FarnebackOF, DISFlowOF, DynamicMasks
+from rodeoflow.optical_flow import BaseOF, TorchFarnebackOF, DISFlowOF, DynamicMasks
 from rodeoflow.utils.preprocess_video import get_video_for_marker, video_info
 from rodeoflow.utils.motion_processing import smooth, freq_analysis2, dlc_pointdistance2, hilbert_peaks
 
@@ -68,36 +68,42 @@ class FaceAnalyzer():
                        base_resolution, manual_anchor)
 
     def _process_raw_data(self, smoothing_windows_sec, na_limit, FaceCam_FPS, interpolation_limits_frames, face_raw):
-        face_raw.iloc[:, (face_raw.isnull().mean()>na_limit).values] = np.nan
+        face_raw = face_raw.copy()
+        face_raw.iloc[:, (face_raw.isnull().mean() > na_limit).values] = np.nan
 
-        # Interpolate missing values
+        # Interpolate missing values (inside gaps only, never extrapolating leading/trailing NaNs)
         face_interp = face_raw.copy()
-        face_interp[['PupilX', 'PupilY', 'PupilMotion', 'PupilDiam']] = \
-                face_interp[['PupilX', 'PupilY', 'PupilMotion', 'PupilDiam']].interpolate(
-                    method='linear', limit=interpolation_limits_frames['pupil'])
+        pupil_cols = ['PupilX', 'PupilY', 'PupilMotion', 'PupilDiam']
+        face_interp[pupil_cols] = face_interp[pupil_cols].interpolate(
+            method='linear', limit=interpolation_limits_frames['pupil'], limit_area='inside'
+        )
+        if 'EyeLidDist' in face_interp:
+            face_interp['EyeLidDist'] = face_interp['EyeLidDist'].interpolate(
+                method='linear', limit=interpolation_limits_frames['eyelid'], limit_area='inside'
+            )
 
-        # Smoothen data
-        smoothing_windows_frames = {x: int(k * FaceCam_FPS)
+        # Smoothen data without widening NaN gaps (min_periods=1)
+        smoothing_windows_frames = {x: max(1, int(round(k * FaceCam_FPS)))
                                     for (x, k) in smoothing_windows_sec.items()}
         face_smooth = face_interp.copy()
         face_smooth['PupilDiam'] = face_smooth['PupilDiam'].rolling(
-                window=smoothing_windows_frames['PupilDiam'], center=True).mean().astype('float32')
-        face_smooth[['PupilX', 'PupilY', 'PupilMotion']] = \
-                face_smooth[['PupilX', 'PupilY', 'PupilMotion']].rolling(
-                window=smoothing_windows_frames['PupilMotion'], center=True).mean().astype('float32')
-        face_smooth.loc[:, face_smooth.columns.str.startswith('MotionEnergy')] = \
-                face_smooth.loc[:, face_smooth.columns.str.startswith('MotionEnergy')].rolling(
-                window=smoothing_windows_frames['MotionEnergy'], center=True).mean().astype('float32')
+            window=smoothing_windows_frames['PupilDiam'], center=True, min_periods=1
+        ).mean().astype('float32')
+        face_smooth[['PupilX', 'PupilY', 'PupilMotion']] = face_smooth[['PupilX', 'PupilY', 'PupilMotion']].rolling(
+            window=smoothing_windows_frames['PupilMotion'], center=True, min_periods=1
+        ).mean().astype('float32')
+        me_cols = face_smooth.columns.str.startswith('MotionEnergy')
+        face_smooth.loc[:, me_cols] = face_smooth.loc[:, me_cols].rolling(
+            window=smoothing_windows_frames['MotionEnergy'], center=True, min_periods=1
+        ).mean().astype('float32')
 
-        # Calculate 2D pupil speed from frame-to-frame displacement
-        pupil_x = median_filter(face_smooth["PupilX"].to_numpy(dtype=float), size=3)
-        pupil_y = median_filter(face_smooth["PupilY"].to_numpy(dtype=float), size=3)
+        # NaN-safe 3-frame median filter for 2D pupil speed
+        pupil_x = face_smooth["PupilX"].rolling(window=3, center=True, min_periods=1).median().to_numpy(dtype=float)
+        pupil_y = face_smooth["PupilY"].rolling(window=3, center=True, min_periods=1).median().to_numpy(dtype=float)
         vx = np.diff(pupil_x) * FaceCam_FPS
         vy = np.diff(pupil_y) * FaceCam_FPS
         speed_px_s = np.hypot(vx, vy)
-        # Estimate a fixed open-eye reference from the larger valid eyelid
-        # separations in this recording. Do not normalize frame by frame:
-        # eyelid separation changes during blinks.
+
         lid_dist = face_interp["EyeLidDist"].to_numpy(dtype=float)
         valid_lid_dist = lid_dist[np.isfinite(lid_dist) & (lid_dist > 0)]
         if valid_lid_dist.size:
@@ -105,21 +111,29 @@ class FaceAnalyzer():
             reference_lid_separation = np.median(valid_lid_dist[valid_lid_dist >= upper_lid_cutoff])
         else:
             reference_lid_separation = np.nan
+
         if np.isfinite(reference_lid_separation) and reference_lid_separation > 0:
             speed_normalized = speed_px_s / reference_lid_separation
         else:
             speed_normalized = np.full(speed_px_s.shape, np.nan)
-        # Align each transition speed to the frame where that transition ends
+
         speed_px_s_by_frame = np.full(len(face_smooth), np.nan)
         speed_px_s_by_frame[1:] = speed_px_s
         speed_normalized_by_frame = np.full(len(face_smooth), np.nan)
         speed_normalized_by_frame[1:] = speed_normalized
         face_smooth["PupilSpeed_px_s"] = pd.Series(speed_px_s_by_frame, index=face_smooth.index)
         face_smooth["PupilSpeed_EyeOpeningPerSec"] = pd.Series(speed_normalized_by_frame, index=face_smooth.index)
-        # Z-score continuous signals; face_smooth retains the interpretable
-        # pixel-per-second and normalized speed values.
-        face_zscore = face_smooth.apply(lambda a: (a - a.mean()) / a.std(ddof=0))
-        # Adaptive thresholds with hysteresis, applied to normalized speed
+
+        # Safe z-score: preserves NaNs and avoids division by zero on constant columns
+        def _safe_zscore(col: pd.Series) -> pd.Series:
+            std = col.std(ddof=0)
+            if not np.isfinite(std) or std == 0:
+                return pd.Series(np.nan, index=col.index)
+            return (col - col.mean()) / std
+
+        face_zscore = face_smooth.apply(_safe_zscore)
+
+        # Event flags: preserve NaN where underlying tracking is missing instead of coding missing as 0
         is_saccade = np.zeros(len(speed_normalized), dtype=bool)
         valid_speed = np.isfinite(speed_normalized)
         if valid_speed.any():
@@ -131,50 +145,60 @@ class FaceAnalyzer():
                 candidate_frames = np.flatnonzero(valid_speed & (speed_normalized > high_thr))
                 for peak in candidate_frames:
                     start = peak
-                    while (start > 0 and valid_speed[start - 1] and speed_normalized[start - 1] > low_thr):
+                    while start > 0 and valid_speed[start - 1] and speed_normalized[start - 1] > low_thr:
                         start -= 1
                     end = peak
-                    while (end + 1 < len(speed_normalized) and valid_speed[end + 1] and speed_normalized[end + 1] > low_thr):
+                    while end + 1 < len(speed_normalized) and valid_speed[end + 1] and speed_normalized[end + 1] > low_thr:
                         end += 1
                     is_saccade[start:end + 1] = True
-        saccade_frames = np.zeros(len(face_smooth), dtype=int)
-        saccade_frames[1:] = is_saccade.astype(int)
-        face_zscore["Saccades"] = pd.Series(saccade_frames, index=face_smooth.index)
-        face_zscore["EyeBlink"] = pd.Series(face_interp["EyeLidDist"] < face_interp["EyeLidDist"].median() * 0.75,index=face_smooth.index,).astype(int)
-        # Concatenating all data types into multi-level dataframe
-        face = pd.concat({'raw': face_raw, 'interpolated': face_interp, 'smooth': face_smooth, 'zscore': face_zscore}, names=['Data_type'], axis=1)
 
+        saccade_frames = np.full(len(face_smooth), np.nan, dtype=float)
+        saccade_frames[1:][valid_speed] = is_saccade[valid_speed].astype(float)
+        face_zscore["Saccades"] = pd.Series(saccade_frames, index=face_smooth.index)
+
+        valid_lid = face_interp["EyeLidDist"].notna()
+        eyeblink = pd.Series(np.nan, index=face_smooth.index, dtype=float)
+        eyeblink[valid_lid] = (face_interp.loc[valid_lid, "EyeLidDist"] < face_interp["EyeLidDist"].median() * 0.75).astype(float)
+        face_zscore["EyeBlink"] = eyeblink
+
+        if "Chew" in face_smooth:
+            face_zscore["Chew"] = face_smooth["Chew"]
+
+        face = pd.concat(
+            {'raw': face_raw, 'interpolated': face_interp, 'smooth': face_smooth, 'zscore': face_zscore},
+            names=['Data_type'], axis=1,
+        )
         return face
 
     def _pupilextraction(self, pupil_markers_xy_confident):
-        pupil_circle = np.zeros(
-            shape=(len(pupil_markers_xy_confident), 2), dtype=object)
+        n_frames = len(pupil_markers_xy_confident)
+        pupil_x = np.full(n_frames, np.nan, dtype=np.float32)
+        pupil_y = np.full(n_frames, np.nan, dtype=np.float32)
+        pupil_diam = np.full(n_frames, np.nan, dtype=np.float32)
         print("Fitting circle to pupil...")
 
-        # 2D points from DLC MouseFace
-        for i in tqdm(range(len(pupil_markers_xy_confident))):
-            pupilpoints = np.float32(pupil_markers_xy_confident[i].reshape(6, 2))
-            pupil_circle[i, :] = cv2.minEnclosingCircle(pupilpoints)
+        for i in tqdm(range(n_frames)):
+            pts = pupil_markers_xy_confident[i].reshape(6, 2)
+            valid = np.isfinite(pts).all(axis=1)
+            if valid.sum() >= 3:  # Need at least 3 valid keypoints for a meaningful enclosing circle
+                (cx, cy), radius = cv2.minEnclosingCircle(np.float32(pts[valid]))
+                pupil_x[i] = cx
+                pupil_y[i] = cy
+                pupil_diam[i] = radius * 2.0
 
-        # extract pupil centroid
-        pupil_centre = np.asarray(tuple(pupil_circle[:, 0]), dtype=np.float32)
-        pupil_x_raw = pd.Series(pupil_centre[:, 0])
-        pupil_y_raw = pd.Series(pupil_centre[:, 1])
+        pupil_x_raw = pd.Series(pupil_x)
+        pupil_y_raw = pd.Series(pupil_y)
+        pupil_diam_raw = pd.Series(pupil_diam)
 
-        # extract pupil movement
-        pupil_xy = pd.DataFrame(
-            np.array((pupil_x_raw, pupil_y_raw)).T, columns=['x', 'y'])
-        pupil_xy[pupil_xy == 0] = np.nan
-        pupil_xydist_raw = pd.Series(np.linalg.norm(pupil_xy.diff(), axis=1))
+        pupil_xy = pd.DataFrame({'x': pupil_x_raw, 'y': pupil_y_raw})
+        pupil_xydist_raw = pd.Series(np.linalg.norm(pupil_xy.diff(), axis=1), dtype=np.float32)
 
-        # extract pupil diameter
-        pupil_diam_raw = pd.Series(pupil_circle[:, 1], dtype=np.float32)
-        pupil_diam_raw *= 2
-
-        return pd.DataFrame({'PupilX': pupil_x_raw,
-                            'PupilY': pupil_y_raw,
-                            'PupilMotion': pupil_xydist_raw,
-                            'PupilDiam': pupil_diam_raw})
+        return pd.DataFrame({
+            'PupilX': pupil_x_raw,
+            'PupilY': pupil_y_raw,
+            'PupilMotion': pupil_xydist_raw,
+            'PupilDiam': pupil_diam_raw,
+        })
 
     def _eyeblink(self, dlc_face, eyelid_conf_thresh=.999, eyelid_smooth_window=25, eyelid_interpolation_limit=150):
         eyelid_labels_top = np.array(dlc_face.values[:, [15, 16]]) * (dlc_face.values[:, [17, 17]] > eyelid_conf_thresh)
@@ -336,74 +360,74 @@ class FaceAnalyzer():
         return masks, face_anchor
 
     def _has_gpu_support(self):
-        '''
-        Tests if the installation has proper GPU support (and if a GPU is actually available).
-        First check: OpenCV with CUDA support (needs to be compiled on machine!!)
-        Second check: PyTorch with CUDA support
+        """
+        Tests whether PyTorch hardware acceleration (CUDA or Apple MPS) is available
+        for TorchFarnebackOF.
+        """
+        import torch
+        has_torch_cuda = torch.cuda.is_available()
+        has_torch_mps = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
 
-        if 'Farneback' is specified as of_backend and there is no opencv CUDA installation,
-        this will still return False even if it runs on a GPU system!!
-        '''
-        has_cv2_cuda = hasattr(cv2, "cuda") and cv2.cuda.getCudaEnabledDeviceCount() > 0
-
-        if not has_cv2_cuda and (self.opticalflow_enigne == "FB"):
-            print("No Opencv with GPU support detected, sorry. Ensure to have a working nvidia GPU." \
-                "If you have, try switching mf_config.of_backend to 'RAFT' ")
+        if self.opticalflow_enigne == "FB" and not (has_torch_cuda or has_torch_mps):
+            print("No PyTorch GPU (CUDA/MPS) detected. Falling back to DIS optical flow on CPU...")
             return False
 
-        if has_cv2_cuda and (self.opticalflow_enigne == "FB"):
-            return True
-
-        return False # safe fallback
+        return has_torch_cuda or has_torch_mps
 
     def _facemotion(self, videopath, masks, face_anchor, videoslice=[], use_nmf_masks=True):
-        cap = cv2.VideoCapture(str(videopath))
-        if videoslice:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, videoslice[0])
-        ret, frame = cap.read()
-        if not ret:
-            raise RuntimeError(f"Could not read video {videopath} for DynamicMasks")
-
-        height, width = frame.shape[:2]
-        prev_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        cap.release()
-
-        # Generate NMF masks
-        if use_nmf_masks:
-            print("Generating dynamic masks via NMF...")
-            dyn_masks = DynamicMasks(str(videopath), width, height)
-            dyn_masks.set_masks(masks)
-            dyn_masks.set_anchors(face_anchor)
-            masks_sp, px_counts = dyn_masks.generate_updated_masks(prev_gray)
-            
-            # Convert sparse masks back to a list of dense 2D arrays 
-            dense_masks_flat = masks_sp.toarray()
-            updated_masks = []
-            for m in dense_masks_flat:
-                # Reshape and ensure mask matches (height, width) orientation
-                mask_2d = m.reshape((height, width), order='C').astype(np.float32)
-                updated_masks.append(mask_2d)
-            masks = updated_masks # Overwrite the original masks
-        else:
-            print("Continuing without NMF masks")
-
-        # Initialize and run the Optical Flow
-        gpu_flow : BaseOF = None
-        if self.opticalflow_enigne == 'FB':
-            gpu_flow = FarnebackOF(downsample_factor=self.downsampling_factor)
-        elif self.opticalflow_enigne == 'DIS':
-            gpu_flow = DISFlowOF(downsample_factor=self.downsampling_factor)
-        else:
-            raise RuntimeError(f"Unexpected flow type {self.opticalflow_enigne}, expected 'DIS' or 'FB'.")
-
-        gpu_flow.save_vectors = self.save_vectorfield
-
         if videoslice:
             start, end = videoslice[0], videoslice[1]
         else:
             start, end = 0, None
 
+        # Initialize and open the Optical Flow backend
+        gpu_flow: BaseOF = None
+        if self.opticalflow_enigne == 'FB':
+            gpu_flow = TorchFarnebackOF(
+                downsample_factor=self.downsampling_factor,
+                save_vectors=self.save_vectorfield,
+                motion_model="translation"
+
+            )
+        elif self.opticalflow_enigne == 'DIS':
+            gpu_flow = DISFlowOF(
+                downsample_factor=self.downsampling_factor,
+                save_vectors=self.save_vectorfield,
+            )
+        else:
+            raise RuntimeError(f"Unexpected flow type {self.opticalflow_enigne}, expected 'DIS' or 'FB'.")
+
         gpu_flow.open(videopath, start=start, end=end)
+        gpu_flow.set_anchors(face_anchor)
+
+        # Generate NMF masks using the shared backend
+        if use_nmf_masks:
+            print("Generating dynamic masks via NMF...")
+            cap = cv2.VideoCapture(str(videopath))
+            if start:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+            ret, frame = cap.read()
+            cap.release()
+            if not ret or frame is None:
+                gpu_flow.close()
+                raise RuntimeError(f"Could not read reference frame from {videopath} for DynamicMasks")
+
+            prev_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+            dyn_masks = DynamicMasks(gpu_flow)
+            dyn_masks.set_masks(masks)
+            masks_sp, _ = dyn_masks.generate_updated_masks(prev_gray)
+
+            # Convert sparse masks back to a list of dense 2D arrays
+            dense_masks_flat = masks_sp.toarray()
+            masks = [
+                m.reshape((gpu_flow.height, gpu_flow.width), order='C').astype(np.float32)
+                for m in dense_masks_flat
+            ]
+        else:
+            print("Continuing without NMF masks")
+
+        # Set finalized masks and run full-video optical flow
         gpu_flow.set_masks(masks)
 
         of_start_time = time.perf_counter()
@@ -411,14 +435,18 @@ class FaceAnalyzer():
         of_runtime = time.perf_counter() - of_start_time
 
         motion = np.hstack([out['diff'], out['mag'], out['ang']])
-        cols = ['MotionEnergy_Nose','MotionEnergy_Whiskerpad','MotionEnergy_Mouth','MotionEnergy_Cheek',
-                'OFmag_Nose','OFmag_Whiskerpad','OFmag_Mouth','OFmag_Cheek',
-                'OFang_Nose','OFang_Whiskerpad','OFang_Mouth','OFang_Cheek']
+        cols = [
+            'MotionEnergy_Nose', 'MotionEnergy_Whiskerpad', 'MotionEnergy_Mouth', 'MotionEnergy_Cheek',
+            'OFmag_Nose', 'OFmag_Whiskerpad', 'OFmag_Mouth', 'OFmag_Cheek',
+            'OFang_Nose', 'OFang_Whiskerpad', 'OFang_Mouth', 'OFang_Cheek',
+        ]
 
         df_statistics = pd.DataFrame(motion, columns=cols)
         flow_grid = out["flow_grid"] if self.save_vectorfield else None
+        self._grad_grid = out.get("grad_grid")
 
-        num_frames = len(df_statistics) 
+
+        num_frames = len(df_statistics)
         of_throughput_fps = num_frames / of_runtime if of_runtime > 0 else 0.0
         print(f"Optical Flow Runtime:     {of_runtime:.4f} s")
         print(f"Total Frames Processed:   {num_frames}")
@@ -640,4 +668,7 @@ class FaceAnalyzer():
         face = self._process_raw_data(self.cfg.smoothing_windows_sec, self.cfg.na_limit, fps, interpolation_limits, face_raw)
         self._to_h5(out_file, updated_face_masks, face_anchor, face)
         if flow_grid is not None:
-            np.savez_compressed(out_grid, flow=flow_grid)
+            arrays = {"flow": flow_grid}
+            if self._grad_grid is not None:
+                arrays["grad"] = self._grad_grid
+            np.savez_compressed(out_grid, **arrays)
